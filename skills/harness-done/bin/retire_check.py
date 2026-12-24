@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """은퇴 검사 — 은퇴시킨 옛 이름이 ~/projects 전 레포의 추적 파일에 남았는지 확인한다.
 
-사용: python retire_check.py "<옛 이름>" ["<옛 이름2>" ...] [--root ~/projects] [--json] [--include-history]
+사용: python retire_check.py "<옛 이름>" ["<옛 이름2>" ...] [--root ~/projects] [--json] [--include-history] [--path <레포 상대 경로>]...
+--path 를 주면 --root 대신 현재 레포(cwd 의 git 루트)에서 그 경로 아래만 훑는다.
 exit 0 = 잔존 0, 1 = 잔존 있음.
 """
 import argparse
@@ -29,10 +30,12 @@ def is_history(path):
     return any(fnmatch.fnmatch(name, g) for g in HISTORY_NAME_GLOBS)
 
 
-def grep_repo(repo, names):
+def grep_repo(repo, names, paths=()):
     cmd = ["git", "-C", repo, "grep", "-n", "-I", "-F"]
     for n in names:
         cmd += ["-e", n]
+    if paths:
+        cmd += ["--", *paths]
     r = subprocess.run(cmd, capture_output=True, encoding="utf-8", errors="replace")
     hits = []
     for line in r.stdout.splitlines():
@@ -48,17 +51,28 @@ def main():
     ap.add_argument("--root", default=os.path.join("~", "projects"))
     ap.add_argument("--json", action="store_true")
     ap.add_argument("--include-history", action="store_true")
+    ap.add_argument("--path", action="append", default=[])
     a = ap.parse_args()
     root = os.path.expanduser(a.root)
 
     results = {}
-    for d in sorted(os.listdir(root)):
-        repo = os.path.join(root, d)
-        if d in SKIP_REPO_DIRS or not os.path.exists(os.path.join(repo, ".git")):
-            continue
-        hits = [h for h in grep_repo(repo, a.names) if a.include_history or not is_history(h[0])]
+    if a.path:
+        top = subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True, encoding="utf-8")
+        if top.returncode != 0:
+            print("--path 는 git 레포 안에서만 쓴다", file=sys.stderr)
+            return 2
+        repo = top.stdout.strip()
+        hits = [h for h in grep_repo(repo, a.names, a.path) if a.include_history or not is_history(h[0])]
         if hits:
-            results[d] = hits
+            results[os.path.basename(repo)] = hits
+    else:
+        for d in sorted(os.listdir(root)):
+            repo = os.path.join(root, d)
+            if d in SKIP_REPO_DIRS or not os.path.exists(os.path.join(repo, ".git")):
+                continue
+            hits = [h for h in grep_repo(repo, a.names) if a.include_history or not is_history(h[0])]
+            if hits:
+                results[d] = hits
 
     total = sum(len(v) for v in results.values())
     if a.json:

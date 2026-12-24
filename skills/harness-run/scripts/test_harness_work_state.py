@@ -401,16 +401,11 @@ def test_representation_tolerance_does_not_weaken_tamper_detection(tmp_path):
 
 
 def test_normalizer_matches_the_approver_side(tmp_path):
-    """작성자(custom-skills approve_harness_plan.py)와 검증자의 정규화는 반드시 같다.
+    """작성자(스킬 원본 approve_harness_plan.py)와 검증자의 정규화는 반드시 같다.
 
     둘이 갈리면 승인 직후부터 hash 가 안 맞아 continuation 이 상시 차단된다.
     """
-    approver = (
-        Path.home() / "projects" / "custom-skills" / "promoted" / "harness-run" / "scripts"
-        / "approve_harness_plan.py"
-    )
-    if not approver.is_file():
-        pytest.skip("custom-skills 체크아웃 없음")
+    approver = Path(__file__).with_name("approve_harness_plan.py")
     import importlib.util
 
     spec = importlib.util.spec_from_file_location("_approver", approver)
@@ -998,33 +993,6 @@ def test_next_chained_ready_when_chain_member_has_plan(tmp_path, monkeypatch, ca
     assert payload["milestone_id"] == "M2"
 
 
-def test_resume_triggers_chain_handoff_on_resume(tmp_path, monkeypatch, capsys) -> None:
-    calls: list[tuple[str, str]] = []
-    monkeypatch.setattr(state, "resume_work", lambda root, wid, token: (True, "resumed"))
-    monkeypatch.setattr(state, "require_approval", lambda root, token, wid, runtime: (True, "PASS"))
-    import chain_handoff
-    monkeypatch.setattr(chain_handoff, "on_resume", lambda root, wid, **kw: calls.append((root, wid)) or ["started"])
-    monkeypatch.setattr(sys, "argv", ["harness_work_state.py", "resume", "--root", str(tmp_path),
-                                      "--work-id", "W1", "--session", "claude:abc"])
-    assert state.main() == 0
-    assert calls and calls[0][1] == "W1"
-    assert "started" in capsys.readouterr().out
-
-
-def test_resume_withholds_started_when_receipt_mismatches(tmp_path, monkeypatch, capsys) -> None:
-    """D8 ③ — 영수증이 어긋나면 started 를 보내지 않는다(예전 세션이 열린 채 남도록)."""
-    calls: list[tuple[str, str]] = []
-    monkeypatch.setattr(state, "resume_work", lambda root, wid, token: (True, "resumed"))
-    monkeypatch.setattr(state, "require_approval", lambda root, token, wid, runtime: (False, "hash does not match"))
-    import chain_handoff
-    monkeypatch.setattr(chain_handoff, "on_resume", lambda root, wid, **kw: calls.append((root, wid)) or ["started"])
-    monkeypatch.setattr(sys, "argv", ["harness_work_state.py", "resume", "--root", str(tmp_path),
-                                      "--work-id", "W1", "--session", "claude:abc"])
-    assert state.main() == 1
-    assert calls == []
-    assert "started 보류" in capsys.readouterr().out
-
-
 def test_next_chained_exit_1_when_chain_all_done(tmp_path, monkeypatch, capsys) -> None:
     _goal_state(tmp_path)
     text = (tmp_path / "ROADMAP.md").read_text(encoding="utf-8").replace('status="pending"', 'status="completed"')
@@ -1204,7 +1172,7 @@ def test_next_chained_own_chain_wins_over_older_chain_containing_done_id(tmp_pat
     assert state.chain_scope(payload, payload["works"]["w156"]) == ["m158", "m159"]
     found, _ = state.chain_next(tmp_path, payload["works"]["w156"], payload)
     assert found == {"status": "ready", "milestone_id": "M158",
-                     "plan_path": "plans/2026-11-08-m158-screens.md"}
+                     "plan_path": "plans/2026-11-08-m158-screens.md", "stop_points": []}
     assert state.next_chained_milestone(tmp_path, payload["works"]["w156"], payload) == {
         "milestone_id": "M158", "plan_path": "plans/2026-11-08-m158-screens.md"}
 
@@ -1335,3 +1303,188 @@ def test_next_chained_normalizes_work_id_chain_items_to_milestone_id(tmp_path) -
     found, _ = state.chain_next(tmp_path, payload["works"]["m156-frame"], payload)
     assert found is not None
     assert found["status"] == "ready" and found["milestone_id"] == "M158"
+
+
+# M33 step-7: `## 갈래 목록` 은 append-only 절 — 승인 뒤 갈래 행을 더해도 봉인이 깨지지 않는다.
+FANOUT_PLAN = (
+    "# Plan\n## 갈래 목록\n- alpha · 가 · 완료 기준: x · 소유: a/**\n- beta · 나 · 완료 기준: y · 소유: b/**\n"
+    "\n## 단계\n" + PLAN_BODY
+)
+
+
+def test_fanout_row_append_keeps_approval(tmp_path):
+    plan = tmp_path / "plan.md"
+    plan.write_text(FANOUT_PLAN, encoding="utf-8")
+    digest = state.plan_fingerprint(plan)
+
+    plan.write_text(FANOUT_PLAN.replace("소유: b/**\n", "소유: b/**\n- gamma · 다 · 완료 기준: z · 소유: c/**\n"),
+                    encoding="utf-8")
+    assert state.approval_errors(_approved_work(plan, digest), plan) == []
+    plan.write_text(FANOUT_PLAN.replace("## 갈래 목록", "## 갈래 묶음"), encoding="utf-8")
+    assert state.approval_errors(_approved_work(plan, digest), plan) == [
+        "approved plan hash does not match current plan"]
+
+
+def test_receipt_sealed_before_fanout_section_rule_is_still_accepted(tmp_path):
+    """이 규칙 전에 승인된 펼친 메인(갈래 목록까지 봉인한 해시)은 재승인 없이 계속 통과한다."""
+    import hashlib
+
+    plan = tmp_path / "plan.md"
+    plan.write_text(FANOUT_PLAN, encoding="utf-8")
+    old = hashlib.sha256(FANOUT_PLAN.encode("utf-8")).hexdigest()  # 체크박스 빈칸·LF·행말 공백 없음 → 옛 정규화와 같다
+    work = _approved_work(plan, old)
+    assert state.approval_errors(work, plan) == []
+    assert state.approval_verdict(tmp_path, {**work, "plan_path": "plan.md"}).startswith("정규화 일치")
+
+
+# ── 2026-11-22 M37 step-1: ROADMAP pending 블록의 `- 멈출 지점:` 줄 → next-chained `stop_points` ──
+def _stop_points_run(tmp_path, monkeypatch, capsys, stop_line: str | None, with_plan: bool = False):
+    _goal_state(tmp_path)
+    text = (tmp_path / "ROADMAP.md").read_text(encoding="utf-8")
+    if stop_line is not None:
+        text = text.replace("- DoD: two done\n", f"- DoD: two done\n{stop_line}\n")
+    write(tmp_path / "ROADMAP.md", text)
+    if with_plan:
+        write(tmp_path / "plans" / "2026-10-26-m2-second.md", "# Plan\n")
+    monkeypatch.setattr(sys, "argv", ["harness_work_state.py", "next-chained", "--root", str(tmp_path), "--json"])
+    rc = state.main()
+    return rc, json.loads(capsys.readouterr().out)
+
+
+def test_next_chained_reports_stop_points(tmp_path, monkeypatch, capsys) -> None:
+    rc, payload = _stop_points_run(tmp_path, monkeypatch, capsys, "- 멈출 지점: 계획서 확정 전")
+    assert rc == 3
+    assert payload["status"] == "needs-plan"
+    assert payload["stop_points"] == ["계획서 확정 전"]
+
+
+def test_next_chained_reports_stop_points_on_ready_with_comma_list(tmp_path, monkeypatch, capsys) -> None:
+    rc, payload = _stop_points_run(
+        tmp_path, monkeypatch, capsys, "- 멈출 지점: 계획서 확정 전, 출고 전", with_plan=True
+    )
+    assert rc == 0
+    assert payload["status"] == "ready"
+    assert payload["stop_points"] == ["계획서 확정 전", "출고 전"]
+
+
+def test_next_chained_stop_points_empty_without_line(tmp_path, monkeypatch, capsys) -> None:
+    rc, payload = _stop_points_run(tmp_path, monkeypatch, capsys, None)
+    assert rc == 3  # 줄 없는 옛 블록 — exit 코드 불변
+    assert payload["stop_points"] == []
+    rc, payload = _stop_points_run(tmp_path / "r", monkeypatch, capsys, None, with_plan=True)
+    assert rc == 0
+    assert payload["stop_points"] == []
+
+
+def test_next_chained_stop_points_blank_value_is_empty_list_not_next_line(tmp_path, monkeypatch, capsys) -> None:
+    rc, payload = _stop_points_run(tmp_path, monkeypatch, capsys, "- 멈출 지점:")
+    assert rc == 3
+    assert payload["stop_points"] == []  # `[""]` 도, 다음 줄을 값으로 삼은 것도 아니다
+    rc, payload = _stop_points_run(tmp_path / "r", monkeypatch, capsys, "- 멈출 지점:   ")
+    assert payload["stop_points"] == []
+
+
+def test_next_chained_stop_points_none_word_is_empty_list(tmp_path, monkeypatch, capsys) -> None:
+    rc, payload = _stop_points_run(tmp_path, monkeypatch, capsys, "- 멈출 지점: 없음")
+    assert payload["stop_points"] == []
+    rc, payload = _stop_points_run(tmp_path / "r", monkeypatch, capsys, "- 멈출 지점: 없음, ")
+    assert payload["stop_points"] == []
+
+
+def test_next_chained_stop_points_ignores_other_milestone_block(tmp_path, monkeypatch, capsys) -> None:
+    _goal_state(tmp_path)
+    text = (tmp_path / "ROADMAP.md").read_text(encoding="utf-8").replace(
+        "- DoD: three done\n", "- DoD: three done\n- 멈출 지점: 출고 전\n"
+    )
+    write(tmp_path / "ROADMAP.md", text)
+    monkeypatch.setattr(sys, "argv", ["harness_work_state.py", "next-chained", "--root", str(tmp_path), "--json"])
+    assert state.main() == 3
+    assert json.loads(capsys.readouterr().out)["stop_points"] == []  # M2 다음 줄이 아닌 M3 블록의 줄
+
+def test_plan_checklist_reads_heading_with_suffix_and_plan_without_counted_heading(tmp_path):
+    """`## Step 트리 (부연)` 과 세는 절이 없는 계획서가 0/0 으로 읽히던 결함 (2026-11-24 M170 계획서 실측)."""
+    import harness_work_state as hws
+
+    suffix = tmp_path / "suffix.md"
+    suffix.write_text("# p\n\n## Step 트리 (메인 몫)\n- [x] **step-1 — a**\n- [ ] **step-2 — b**\n\n## 메모\n- [ ] 세지 않는다\n",
+                      encoding="utf-8")
+    c = hws.get_plan_checklist(suffix)
+    assert (c.completed, c.remaining) == (1, 1)
+    assert hws.open_plan_steps(suffix.read_text(encoding="utf-8")) == ["step-2"]
+
+    plain = tmp_path / "plain.md"
+    plain.write_text("# p\n\n## 의도\nx\n\n## 할 일\n- [ ] **step-1 — a**\n", encoding="utf-8")
+    assert hws.get_plan_checklist(plain).remaining == 1
+    assert hws.open_plan_steps(plain.read_text(encoding="utf-8")) == ["step-1"]
+    assert hws.open_plan_steps(plain.read_text(encoding="utf-8"), pre_lane_only=True) == []
+
+
+# --- 사용자가 뺀 단계 (2026-12-22 example-project M8): 진행 로그의 「제외」 줄 ---
+EXCLUSION_PLAN = """# p
+
+## Step 트리
+- [x] **step-1 — a**
+  - Dependencies: none
+- [ ] **step-2a — b**
+  - Dependencies: step-1
+- [ ] **step-2b — c**
+  - Dependencies: step-1
+
+## 메모
+{memo}
+## 진행 로그 (append-only)
+{log}
+"""
+EXCLUDE_2A = "- 제외 step-2a: “만들지 말자 이건” — 사용자 2026-12-22"
+
+
+def _exclusion_plan(tmp_path, log="", memo="") -> Path:
+    plan = tmp_path / "p.md"
+    plan.write_text(EXCLUSION_PLAN.format(log=log, memo=memo), encoding="utf-8")
+    return plan
+
+
+def test_excluded_step_leaves_the_count_but_its_sibling_stays(tmp_path):
+    before = state.plan_fingerprint(_exclusion_plan(tmp_path))
+    plan = _exclusion_plan(tmp_path, EXCLUDE_2A)
+    text = plan.read_text(encoding="utf-8")
+    assert state.excluded_steps(text) == {"step-2a": "만들지 말자 이건"}
+    assert state.plan_fingerprint(plan) == before  # 승인 봉인은 그대로다
+    assert state.open_plan_steps(text) == ["step-2b"]
+    work = {"steps": [{"id": i, "label": f"**{i} — {s}**"} for i, s in (("step-1", "a"), ("step-2a", "b"), ("step-2b", "c"))]}
+    for c in (state.get_plan_checklist(plan), state.get_runtime_checklist(work, plan)):
+        assert (c.completed, c.remaining, c.total, c.excluded) == (1, 1, 2, ("step-2a",))
+        assert "step-2b" in c.next_task_label
+
+
+@pytest.mark.parametrize("line", [
+    "- 제외 step-2a: “” — 사용자 2026-12-22",
+    "- 제외 step-2a: 시간이 부족하다 — 사용자 2026-12-22",
+    "- 제외 step-2a: “만들지 말자 이건”",
+    "- 제외 step-2a: “만들지 말자 이건” — 2026-12-22",
+    "- 제외 step-N: “<사용자 말 그대로>” — 사용자 YYYY-MM-DD",
+    "- Ruling: step-2a를 만들지 않는다 — 근거: 위 답",
+])
+def test_exclusion_needs_the_users_words_and_date(tmp_path, line):
+    assert state.excluded_steps(_exclusion_plan(tmp_path, line).read_text(encoding="utf-8")) == {}
+
+
+def test_step_that_only_mentions_the_excluded_one_still_counts(tmp_path):
+    plan = _exclusion_plan(tmp_path, EXCLUDE_2A)
+    write(plan, plan.read_text(encoding="utf-8").replace("**step-2b — c**", "**정리 — step-2a 산출물 정리**"))
+    assert state.get_plan_checklist(plan).remaining == 1
+    assert state.open_plan_steps(plan.read_text(encoding="utf-8")) == ["**정리 — step-2a 산출물 정리**"]
+
+
+def test_exclusion_outside_the_log_or_on_a_finished_step_is_ignored(tmp_path):
+    assert state.excluded_steps(_exclusion_plan(tmp_path, memo=EXCLUDE_2A).read_text(encoding="utf-8")) == {}
+    done = _exclusion_plan(tmp_path, EXCLUDE_2A).read_text(encoding="utf-8").replace("- [ ] **step-2a", "- [x] **step-2a")
+    assert state.excluded_steps(done) == {}
+
+
+def test_exclusion_accepts_plain_quotes_and_many_steps(tmp_path):
+    log = '- 제외 step-2a: "이건 빼자" — 사용자 2026-12-22\n- 제외 step-2b: 「그것도 “빼”자」 — 사용자 2026-12-23'
+    plan = _exclusion_plan(tmp_path, log)
+    assert state.excluded_steps(plan.read_text(encoding="utf-8")) == {"step-2a": "이건 빼자", "step-2b": "그것도 “빼”자"}
+    c = state.get_plan_checklist(plan)
+    assert (c.completed, c.remaining, c.next_task_label) == (1, 0, None)

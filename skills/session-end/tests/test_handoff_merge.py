@@ -272,9 +272,9 @@ def test_unknown_sections_preserved_in_v3():
 
 def test_bom_first_line_is_not_duplicated():
     r = _merge("", "a", "- X 한다\n")
-    r2 = _merge("﻿" + r.text, "a", "﻿- X 한다\n")
+    r2 = _merge("\ufeff" + r.text, "a", "\ufeff- X 한다\n")
     assert _todos(r2.text) == ["- X 한다 (2026-11-07 · a)"]
-    assert "﻿" not in r2.text
+    assert "\ufeff" not in r2.text
 
 
 def test_parse_input_strips_carried_tails():
@@ -314,6 +314,49 @@ def test_main_checkout_resolves_linked_worktree(tmp_path: Path):
     _git(repo, "worktree", "add", "-q", str(wt), "-b", "feat")
     assert hm.main_checkout(wt).resolve() == repo.resolve()
     assert hm.main_checkout(repo).resolve() == repo.resolve()
+
+
+def _worktree_pair(tmp_path: Path, main_todos: list[str], wt_todos: list[str]) -> tuple[Path, Path]:
+    repo = _repo(tmp_path)
+    _git(repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "init")
+    wt = tmp_path / "wt"
+    _git(repo, "worktree", "add", "-q", str(wt), "-b", "feat")
+
+    def handoff(todos):
+        return hm.TITLE + "\n\n" + hm.TODO_H + "\n" + "".join(f"- {t} (2026-11-05 · old)\n" for t in todos) \
+            + "\n" + hm.RECENT_H + "\n- 없음.\n"
+
+    (repo / "HANDOFF.md").write_text(handoff(main_todos), encoding="utf-8")
+    (wt / "HANDOFF.md").write_text(handoff(wt_todos), encoding="utf-8")
+    return repo, wt
+
+
+def test_worktree_stale_todo_not_revived_in_main(tmp_path: Path):
+    # 갈래 사본에만 있고 main 에서는 이미 빠진 옛 할 일 X 는 되살아나지 않고, 새 할 일 Y 는 들어간다
+    repo, wt = _worktree_pair(tmp_path, main_todos=["남은 일 M"], wt_todos=["남은 일 M", "옛 할 일 X"])
+    p = _run(wt, "branch-a", "- 옛 할 일 X\n- 새 할 일 Y\n")
+    assert p.returncode == 0, p.stderr + p.stdout
+    todos = "\n".join(_todos((repo / "HANDOFF.md").read_text(encoding="utf-8")))
+    assert "새 할 일 Y" in todos and "남은 일 M" in todos
+    assert "옛 할 일 X" not in todos
+    assert "건너뜀 — 갈래 사본에만 있던 옛 할 일(main 에서 이미 빠짐): 옛 할 일 X" in p.stdout
+
+
+def test_worktree_todo_already_in_main_is_plain_duplicate(tmp_path: Path):
+    # main 에도 있으면 원래대로(중복이라 무시) — 건너뜀 노트 없이 한 줄만 남는다
+    repo, wt = _worktree_pair(tmp_path, main_todos=["공통 일 C"], wt_todos=["공통 일 C"])
+    p = _run(wt, "branch-a", "- 공통 일 C\n")
+    assert p.returncode == 0, p.stderr + p.stdout
+    todos = _todos((repo / "HANDOFF.md").read_text(encoding="utf-8"))
+    assert len([t for t in todos if "공통 일 C" in t]) == 1
+    assert "건너뜀" not in p.stdout
+
+
+def test_merge_stale_keys_skips_only_stale_adds():
+    ops = hm.parse_input("- 옛 할 일 X\n- 새 할 일 Y\n")
+    r = hm.merge("", "a", "Win", ops, TODAY, stale_keys={"옛 할 일 X"})
+    assert _todos(r.text) == ["- 새 할 일 Y (2026-11-07 · a)"]
+    assert r.notes == ["건너뜀 — 갈래 사본에만 있던 옛 할 일(main 에서 이미 빠짐): 옛 할 일 X"]
 
 
 # --- 마감 리뷰 반영 (2026-11-07) ------------------------------------------------
@@ -415,13 +458,13 @@ def test_stdin_bom_bytes_do_not_duplicate_item(tmp_path):
         assert r.returncode == 0, r.stderr
     text = (root / "HANDOFF.md").read_text(encoding="utf-8")
     assert _todos(text) == ["- X 한다 (2026-11-07 · a)"]
-    assert "﻿" not in text and "ï»¿" not in text
+    assert "\ufeff" not in text and "ï»¿" not in text
 
 
 def test_existing_file_bom_before_bullet_is_not_duplicated():
     """이미 오염된 HANDOFF(줄 선두 BOM)에 같은 항목을 다시 넣어도 중복되지 않는다."""
     base = _merge("", "a", "- X 한다\n").text
-    polluted = base.replace("- X 한다", "﻿- X 한다")
+    polluted = base.replace("- X 한다", "\ufeff- X 한다")
     r = _merge(polluted, "a", "- X 한다\n")
     assert _todos(r.text) == ["- X 한다 (2026-11-07 · a)"]
 
@@ -448,3 +491,74 @@ def test_completion_two_hits_keeps_warning_even_if_in_recent():
     r = _merge(existing, "b", "완료: 고친다 = c1\n")
     assert any("완료 처리 못 뺐다" in n and "2건" in n for n in r.notes)
     assert not any("이미 빠져 있다" in n for n in r.notes)
+
+
+def test_merge_always_prints_claude_md_check_line(tmp_path):
+    """병합 끝에 CLAUDE.md 점검 판정이 늘 찍힌다 — 문구만으로는 10/42 마감이 점검을 빠뜨렸다(2026-11-22)."""
+    root = _repo(tmp_path)
+    (root / "CLAUDE.md").write_text("# x\n\n- `docs/a.md`\n", encoding="utf-8")
+    r = _run(root, "t", "- 할 일 하나\n")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "[claude-md] CLAUDE.md 점검:" in r.stdout
+    (root / "CLAUDE.md").unlink()
+    r = _run(root, "t", "- 할 일 둘\n")
+    assert "[claude-md]" not in r.stdout
+
+
+def _handoff_with_wait(root, wait):
+    (root / "HANDOFF.md").write_text(
+        hm.TITLE + "\n\n" + hm.TODO_H + "\n- 기존 할 일 (2026-11-01 · x)\n\n" + hm.WAIT_H + "\n" + wait + "\n",
+        encoding="utf-8",
+    )
+
+
+def test_woken_wait_with_command_runs_and_becomes_judgment_todo(tmp_path):
+    """날짜가 지난 기다리는 일에 `실행:` 이 있으면 마감이 돌리고 결과 문서 + 판정 할 일로 바꾼다(2026-11-22 사용자: 말 안 해도 알아서)."""
+    root = _repo(tmp_path)
+    (root / "scripts").mkdir()
+    (root / "scripts" / "m.py").write_text("print('측정값 42')\n", encoding="utf-8")
+    _handoff_with_wait(root, "- ⏳ 2026-11-05 — 효과를 잰다 실행: `python scripts/m.py` (2026-10-01 · y)")
+    held = _run(root, "t", "")
+    assert held.returncode == 0 and not (root / "research").exists()
+    assert "python scripts/m.py" in (root / "HANDOFF.md").read_text(encoding="utf-8")
+    r = _run(root, "t", "", "--run-waits")
+    assert r.returncode == 0, r.stdout + r.stderr
+    text = (root / "HANDOFF.md").read_text(encoding="utf-8")
+    assert "⏳ 2026-11-05" not in text
+    todo = [l for l in hm.section_lines(text, hm.TODO_H) if "깬 일 결과 판정" in l]
+    assert len(todo) == 1 and "효과를 잰다" in todo[0] and "exit 0" in todo[0]
+    out = list((root / "research").glob("2026-11-07-깬일-*.md"))
+    assert len(out) == 1 and "측정값 42" in out[0].read_text(encoding="utf-8")
+
+
+def test_woken_wait_without_command_becomes_todo(tmp_path):
+    root = _repo(tmp_path)
+    _handoff_with_wait(root, "- ⏳ 2026-11-05 — 손으로 할 일 (2026-10-01 · y)")
+    r = _run(root, "t", "")
+    text = (root / "HANDOFF.md").read_text(encoding="utf-8")
+    assert "⏳ 2026-11-05" not in text
+    assert any("깬 일(2026-11-05): 손으로 할 일" in l for l in hm.section_lines(text, hm.TODO_H)), r.stdout
+
+
+def test_future_wait_is_untouched(tmp_path):
+    root = _repo(tmp_path)
+    _handoff_with_wait(root, "- ⏳ 2026-12-01 — 나중 실행: `python -c \"print(1)\"` (2026-10-01 · y)")
+    _run(root, "t", "")
+    assert "⏳ 2026-12-01" in (root / "HANDOFF.md").read_text(encoding="utf-8")
+    assert not (root / "research").exists()
+
+
+def test_long_wait_matches_original_not_display_prefix(tmp_path):
+    root = _repo(tmp_path)
+    (root / "measure.py").write_text("print(42)", encoding="utf-8")
+    prefix = "매우 긴 확인 대상 " * 10
+    waits = [
+        f"- ⏳ 2026-11-05 — {prefix}수동 (2026-10-01 · y)",
+        f"- ⏳ 2026-11-05 — {prefix}자동" + " 실행: `python measure.py`" * 3 + " (2026-10-01 · y)",
+    ]
+    _handoff_with_wait(root, "\n".join(waits))
+    r = _run(root, "t", "", "--run-waits")
+    text = (root / "HANDOFF.md").read_text(encoding="utf-8")
+    assert r.returncode == 0 and "완료 처리 못 뺐다" not in r.stdout
+    assert "⏳ 2026-11-05" not in text
+    assert text.count("깬 일 결과 판정") == 1 and text.count("깬 일(2026-11-05)") == 1

@@ -33,16 +33,21 @@ def path_tokens(text: str) -> set[str]:
     """백틱 안의 경로처럼 보이는 것(슬래시나 확장자가 있는 것)."""
     tokens = set()
     for raw in TOKEN_RE.findall(text):
-        tok = raw.strip().lstrip("./").rstrip("/").replace("\\", "/")
+        tok = raw.replace("\\", "/").removeprefix("./").rstrip("/")
         if "/" in tok or re.search(r"\.[A-Za-z0-9]{1,5}$", tok):
             tokens.add(tok)
     return tokens
 
 
+def rooted(token: str, path: str) -> bool:
+    """레포 맨 위에서 그대로 읽은 경로 — 그 파일이거나 그 폴더 안."""
+    return path == token or path.startswith(token + "/")
+
+
 def touches(token: str, path: str) -> bool:
     if "/" not in token:  # `SKILL.md` 같은 맨 파일 이름은 루트의 그 파일만 — 아무 폴더의 같은 이름에 걸리지 않게
         return path == token
-    return path == token or path.endswith("/" + token) or path.startswith(token + "/")
+    return rooted(token, path) or path.endswith("/" + token)
 
 
 def check(root: Path) -> list[str]:
@@ -61,12 +66,21 @@ def check(root: Path) -> list[str]:
         elif len(parts) >= 2 and parts[0] == "D":
             gone.append((parts[1], None))
     added = [ln for ln in git(root, "diff", "--name-only", "--diff-filter=A", f"{base}..HEAD").splitlines() if ln]
-    out = []
+    hits: dict[str, list[tuple[str, str | None]]] = {}
     for old, new in gone:
-        for tok in sorted(tokens):
+        for tok in tokens:
             if touches(tok, old):
-                out.append(f"CLAUDE.md 점검: `{tok}` 가 가리키는 {old} 가 " + (f"{new} 로 옮겨졌다" if new else "삭제됐다"))
-                break
+                hits.setdefault(tok, []).append((old, new))
+    tree = git(root, "ls-tree", "-r", "--name-only", "HEAD").splitlines() if hits else []
+    out = []
+    for tok, rows in sorted(hits.items()):
+        # 아직 있으면 그 줄은 살아 있다 — 폴더 안의 파일이나 다른 자리의 사본만 지워진 것이다 (2026-12-23 헛경고 36줄)
+        same = rooted if any(rooted(tok, old) for old, _ in rows) else touches
+        if any(same(tok, path) for path in tree):
+            continue
+        old, new = rows[0]
+        out.append(f"CLAUDE.md 점검: `{tok}` 가 가리키는 {old} 가 " + (f"{new} 로 옮겨졌다" if new else "삭제됐다")
+                   + (f" (외 {len(rows) - 1}개)" if rows[1:] else ""))
     if not out:
         out.append(f"CLAUDE.md 점검: 닿는 것 없음 (삭제·이동 {len(gone)}건을 백틱 경로 {len(tokens)}개와 대조)")
     if added:

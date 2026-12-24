@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import fnmatch
 import re
 from pathlib import Path
 
@@ -23,7 +24,7 @@ DECISION_HEADING = re.compile(r"^##\s+(?:결정 로그|Decision Log)\b.*$", re.M
 DECISION_STATUS = re.compile(r"^\s*-\s*status:\s*(resolved|none-required)\s*$", re.M | re.I)
 UNRESOLVED = re.compile(r"^\s*-\s*(?:status:\s*unresolved|unresolved:|pending-decision:|미해결:|결정 필요:)", re.M | re.I)
 # M7 D1·D4 (2026-08-20): 전역 스캔 어휘에서 bare `PLACEHOLDER` 를 뺐다 — 코퍼스 실측
-# (the-orchestration-repo/harness/evidence/2026-08-20-m7-plan-corpus-before.json)에서 히트 60 중
+# (git 이력의 the-orchestration-repo harness/evidence/2026-08-20-m7-plan-corpus-before.json)에서 히트 60 중
 # 54 가 UI 서술의 평범한 명사였고, 한국어 계획서가 미기입을 그 단어로 적는 관행은 0건.
 # leaf 필드 값 검사(면제 없는 자리)만 6종 전부를 본다 — 전역용/필드용 정규식 분리(D4).
 PLACEHOLDER = re.compile(r"\b(?:TBD|TODO|FIXME|미정|추후\s*결정)\b", re.I)
@@ -342,7 +343,7 @@ def validate_risk(text: str) -> tuple[list[str], dict[str, int]]:
         if hit is None:
             errors.append(
                 f"leaf {leaf_id}: Risk 선언이 없다 — {'|'.join(RISK_VALUES)} 중 하나를 적는다"
-                "(가르는 질문: 이 변경으로 지금까지 통과하던 것이 막히기 시작하는가)"
+                "(판정 장치 변경·레포 밖 부작용·git revert 불가·여러 레포 중 하나면 위험 — 정의는 harness-plan §3)"
             )
             continue
         value, err = parse_risk_value(hit.group(1))
@@ -528,11 +529,7 @@ def _declared_paths(text: str) -> set[str]:
 def _resolve_verify_token(token: str, root: Path, home: Path) -> Path:
     if token.startswith("$HARNESS_SCRIPTS/"):
         tail = token[len("$HARNESS_SCRIPTS/"):]
-        for base in (home / ".claude" / "skills" / "harness-run" / "scripts",
-                     home / ".codex" / "skills" / "harness-run" / "scripts"):
-            if (base / tail).exists():
-                return base / tail
-        return home / ".claude" / "skills" / "harness-run" / "scripts" / tail
+        return Path(__file__).resolve().parent / tail
     if token.startswith("$HARNESS_ROOT/"):
         return root / token[len("$HARNESS_ROOT/"):]
     if token.startswith("~/"):
@@ -566,6 +563,27 @@ def validate_verify_targets(text: str, root: Path) -> list[str]:
                 f"Verify 가 실재하지 않는 경로를 가리킨다: {token} "
                 "— 이 step 이 만드는 파일이면 `Files:`/`Artifact:` 에 적는다. "
                 "교차 레포는 `~/projects/<레포>/…` 로"
+            )
+    return errors
+
+
+# 2026-12-02 example-site M217: reverify_steps 는 Verify 의 백틱 명령을 늘 레포 뿌리에서 돌린다.
+# 「`dir` 에서 `cmd`」 처럼 작업 폴더를 산문으로 적으면 명령이 뿌리에서 돌아 전부 Missing script 로 실패했다.
+# 폴더는 `cd <dir> && <cmd>` 를 한 백틱에 적는다. 승인 전(--pre-approval)에만 FAIL — 이미 승인된 계획서는 깨지 않는다.
+VERIFY_PROSE_DIR_RE = re.compile(r"`([^`\s]+)`[ \t]*에서[ \t]*`([^`]*\s[^`]*)`")
+_FILE_SUFFIX_RE = re.compile(r"\.\w{1,5}$")
+
+
+def validate_verify_prose_dir(text: str) -> list[str]:
+    errors: list[str] = []
+    for match in VERIFY_LINE.finditer(text):
+        for hit in VERIFY_PROSE_DIR_RE.finditer(match.group(1)):
+            directory, command = hit.group(1), hit.group(2).strip()
+            if _FILE_SUFFIX_RE.search(directory.rstrip("/")):
+                continue  # `파일.py` 에서 `rg …` — 폴더 지정이 아니라 파일 안 언급이다
+            errors.append(
+                f"Verify 가 작업 폴더를 산문으로 지정한다: `{directory}` 에서 `{command}` "
+                f"— 재확인은 명령을 레포 뿌리에서 돌린다. 한 백틱 안에 `cd {directory} && {command}` 로 쓴다"
             )
     return errors
 
@@ -615,8 +633,12 @@ def _fanout_section(text: str) -> str | None:
     return re.split(r"^##\s+", tail, maxsplit=1, flags=re.M)[0]
 
 
+_GLOB_RE = re.compile(r"[*?\[]")
+
+
 def _norm_own(item: str) -> str:
-    """소유 항목을 비교용으로 정규화한다 — 백틱·역슬래시·`./`·끝 `/`·끝 `/**`·`/*` 를 걷는다."""
+    """소유 항목을 비교용으로 정규화한다 — 백틱·역슬래시·`./`·끝 `/`·끝 `/**`·`/*` 를 걷는다.
+    중간 글롭(`recipes/**/x-*.md`)은 남긴다 — 겹침 판정이 글롭 모양까지 본다(2026-11-23 example-site M214)."""
     item = item.strip().strip("`").replace("\\", "/")
     while item.startswith("./"):
         item = item[2:]
@@ -626,18 +648,54 @@ def _norm_own(item: str) -> str:
     item = item.rstrip("/")
     if item in ("**", "*", "."):
         return ""
-    m = re.search(r"[*?\[]", item)
-    if m:  # 첫 글롭 문자 앞의 정적 접두 디렉터리가 범위(없으면 레포 전체)
-        item = item[: m.start()].rpartition("/")[0]
     return item
+
+
+def _static_dir(item: str) -> str:
+    """글롭 항목의 첫 글롭 문자 앞 정적 디렉터리(없으면 레포 전체 = 빈 값). 글롭이 없으면 그대로."""
+    m = _GLOB_RE.search(item)
+    return item[: m.start()].rpartition("/")[0] if m else item
+
+
+def _dirs_overlap(a: str, b: str) -> bool:
+    if a == "" or b == "":
+        return True
+    return a == b or b.startswith(a + "/") or a.startswith(b + "/")
+
+
+def _literal_ends(name: str) -> tuple[str, str]:
+    """파일 이름 조각의 글롭 앞 글자·마지막 글롭 뒤 글자."""
+    first = _GLOB_RE.search(name)
+    if not first:
+        return name, name
+    last = max(name.rfind(c) for c in "*?]")
+    return name[: first.start()], name[last + 1:]
 
 
 def _own_overlap(a: str, b: str) -> bool:
     """같은 항목이거나 한쪽이 다른 쪽의 접두 경로면 겹친다(`scripts` 와 `scripts/x.py`).
-    정규화 뒤 빈 값은 레포 전체라 무엇과도 겹친다."""
+    정규화 뒤 빈 값은 레포 전체라 무엇과도 겹친다. 글롭이 있으면 정적 디렉터리가 겹칠 때만 더 보고,
+    파일 이름 조각의 앞·뒤 고정 글자가 어긋나면(`x-*.md` ↔ `y-*.md`, `m214-x*.mjs` ↔ `m214-y*.mjs`) 겹치지 않는다.
+    판정이 안 서면 겹친다고 본다 — 안전 측."""
     if a == "" or b == "":
         return True
-    return a == b or b.startswith(a + "/") or a.startswith(b + "/")
+    ga, gb = bool(_GLOB_RE.search(a)), bool(_GLOB_RE.search(b))
+    if not ga and not gb:
+        return _dirs_overlap(a, b)
+    if not _dirs_overlap(_static_dir(a), _static_dir(b)):
+        return False
+    if ga and gb:
+        pa, sa = _literal_ends(a.rpartition("/")[2])
+        pb, sb = _literal_ends(b.rpartition("/")[2])
+        if not (pa.startswith(pb) or pb.startswith(pa)):
+            return False
+        if not (sa.endswith(sb) or sb.endswith(sa)):
+            return False
+        return True
+    pat, path = (a, b) if ga else (b, a)
+    if "." in path.rpartition("/")[2]:  # 파일로 보이는 경로 — 글롭에 맞는지로 판정
+        return fnmatch.fnmatchcase(path, pat)
+    return True  # 디렉터리일 수 있다 — 안에 맞는 파일이 있을 수 있다
 
 
 def parse_fanout_rows(text: str) -> list[tuple[str, str, str, list[str]]]:
@@ -697,6 +755,95 @@ def validate_fanout(text: str) -> list[str]:
                             "소유는 미리 갈라야 한다(같은 항목이거나 한쪽이 다른 쪽의 접두 경로)"
                         )
     return errors
+
+
+AUTO_OWN_SECTION_RE = re.compile(r"^## 자동 소유 허용[ \t]*\n(.*?)(?=^## |\Z)", re.M | re.S)
+AUTO_OWN_RULE_SINCE = "2026-12-23"  # 이미 승인된 계획은 건드리지 않는다
+AUTO_OWN_ROW_RE = re.compile(r"- ([a-z0-9-]+): ([A-Za-z0-9_./-]+/\*\*)[ \t]*")
+# 이 말로 시작하고 아래에 갈래 줄이 있는 제목 — 이 말을 다루기만 하는 다른 절은 잡지 않는다
+AUTO_OWN_LIKE_RE = re.compile(r"^(#+[ \t]*자동 소유 허용.*)\n(?:(?!#).*\n)*?- [a-z0-9-]+: \S", re.M)
+
+
+def validate_auto_own(text: str) -> list[str]:
+    """`## 자동 소유 허용` 절이 실행 때 읽히는 꼴인지 본다(M42) — 틀린 줄은 말없이 무시돼 자동 추가가 안 된다."""
+    body = CODE_FENCE.sub("", text)
+    sections = AUTO_OWN_SECTION_RE.findall(body)
+    odd = [line for line in AUTO_OWN_LIKE_RE.findall(body) if line.rstrip() != "## 자동 소유 허용"]
+    if not (sections or odd) or not _created_on_or_after(text, AUTO_OWN_RULE_SINCE):
+        return []
+    if odd:
+        return [f"절 제목은 `## 자동 소유 허용` 그대로 적는다 — 다르면 실행 때 없는 절이 된다: {odd[0].strip()[:70]}"]
+    if _fanout_section(text) is None:
+        return ["`## 자동 소유 허용` 절은 `## 갈래 목록` 이 있는 펼친 계획에서만 둔다"]
+    if len(sections) > 1:
+        return ["`## 자동 소유 허용` 절이 둘 이상이다 — 하나로 합친다"]
+    lanes = {row[0] for row in parse_fanout_rows(text)}
+    errors: list[str] = []
+    for line in sections[0].splitlines():
+        if not line.strip() or line.lstrip().startswith(">"):
+            continue
+        m = AUTO_OWN_ROW_RE.fullmatch(line)
+        if m is None or any(part == "" or part.startswith(".") for part in m.group(2).split("/")):
+            errors.append("`## 자동 소유 허용` 줄은 `- <갈래 id>: 폴더/**` 꼴로 한 줄에 폴더 하나만 적는다"
+                          f"(`./`·점으로 시작하는 폴더는 실행 때 맞지 않는다): {line.strip()[:70]}")
+        elif m.group(1) not in lanes:
+            errors.append(f"`## 자동 소유 허용` 의 갈래 id 가 갈래 목록에 없다: {m.group(1)}")
+    return errors
+
+
+PRE_LANE_HEADING_RE = re.compile(r"^##[ \t]+갈래 전 main 선행.*$", re.M)
+
+
+def _pre_lane_section(text: str) -> str | None:
+    """`## 갈래 전 main 선행` 절 본문(없으면 None). 코드 펜스 안의 예시 제목은 절로 읽지 않는다."""
+    fenceless = CODE_FENCE.sub(lambda m: "\n" * m.group(0).count("\n"), text)
+    heading = PRE_LANE_HEADING_RE.search(fenceless)
+    if heading is None:
+        return None
+    tail = fenceless[heading.end():]
+    return re.split(r"^##\s+", tail, maxsplit=1, flags=re.M)[0]
+
+
+def pre_lane_leaf_ids(text: str) -> list[str]:
+    """`## 갈래 전 main 선행` 절의 leaf id — main 이 갈래를 열기 전에 실행·커밋하는 leaf.
+    leaf 필드 검사는 validate() 의 전역 leaf 검사가 다른 leaf 와 똑같이 한다."""
+    section = _pre_lane_section(text)
+    if section is None:
+        return []
+    return [m.group("id") for m in LEAF_ID_HEADING.finditer(section)]
+
+
+# ── 전체 검사 자리 (2026-12-06) ──────────────────────────────────────────────
+# ADR 0040 결정 4: 마감은 전체 검사를 요구하지 않는다 — 출시·배포 직전과 사용자 요청 때만.
+# ADR 0041: 펼친 계획만 마지막 갈래를 거둔 뒤 main 에서 1회. 단일 계획·갈래 계획은 0040 그대로.
+# 사고: SKILL 「검사 자리는 하나씩」이 펼친 계획 규칙인데 단일 계획에도 읽혀, example-project
+# M10~M13(전부 단일)이 매번 마지막 leaf 로 `cargo test --workspace`(약 25분)를 돌렸다.
+FULL_SUITE_REASON_RE = re.compile(r"^[ \t]*-[ \t]*전체 검사 사유[ \t]*:[ \t]*\S", re.M)
+
+
+def validate_full_suite_seat(text: str) -> list[str]:
+    """갈래 목록이 없는 계획에 「전체 검사」 leaf 가 있으면 사유 줄을 요구한다(승인 전만)."""
+    if _fanout_section(text) is not None or FULL_SUITE_REASON_RE.search(text):
+        return []
+    return [
+        f"{m.group('id')}: 단일 계획에 전체 검사 leaf 가 있다 — 마감은 전체 검사를 요구하지 않는다(ADR 0040 결정 4). "
+        "마지막 leaf 는 변경 범위·인접 회귀 검사와 실구동 확인으로 바꾼다. 출시·배포 직전이거나 사용자가 요청했으면 "
+        "`- 전체 검사 사유: <출시|배포|사용자 요청 — 한 줄>` 을 적는다"
+        for m in leaf_headings(text)
+        if "전체 검사" in m.group("slug")
+    ]
+
+
+def validate_pre_lane(text: str) -> list[str]:
+    """갈래 목록 없이 `## 갈래 전 main 선행` 절만 있으면 FAIL — 펼치지 않는 계획은 단일 계획이다."""
+    if _pre_lane_section(text) is None:
+        return []
+    if _fanout_section(text) is None:
+        return [
+            "`## 갈래 전 main 선행` 절은 `## 갈래 목록` 이 있는 펼친 계획에서만 둔다 — "
+            "갈래를 안 펼치면 그 leaf 는 일반 step 으로 둔다"
+        ]
+    return []
 
 
 def validate_dispatch(text: str) -> list[str]:
@@ -896,6 +1043,104 @@ def validate_destructive_declaration(text: str) -> list[str]:
     ]
 
 
+# 움직이는 축 줄 (2026-11-22 M36 step-4 — 규약 정본 the-orchestration-repo/docs/north-star-convention.md §5).
+# milestone 절에 `- **움직이는 축**: <축 이름 | 없음 — 사유>` 한 줄이 필수다. 존재와 값의 형식만
+# 본다(축 이름이 실재하는지는 승인자 몫). 생성일 AXIS_RULE_SINCE 이후 계획서만 — 옛 계획서는
+# 기록 동결, 생성일을 못 읽으면 면제(생성일 게이팅).
+AXIS_RULE_SINCE = "2026-11-23"
+AXIS_LINE_RE = re.compile(r"^[ \t]*-[ \t]*\*\*움직이는 축\*\*[ \t]*[:：][ \t]*(.*)$", re.M)
+_MILESTONE_SECTION_RE = re.compile(r"^## milestone[^\n]*\n(.*?)(?=^## |\Z)", re.M | re.S)
+_AXIS_NONE_RE = re.compile(r"^없음(?![가-힣\w])[ \t]*(.*)$")
+
+
+def validate_moving_axis(text: str) -> list[str]:
+    if not _created_on_or_after(text, AXIS_RULE_SINCE):
+        return []
+    fenceless = CODE_FENCE.sub(lambda m: "\n" * m.group(0).count("\n"), text)
+    section = _MILESTONE_SECTION_RE.search(fenceless)
+    hit = AXIS_LINE_RE.search(section.group(1)) if section else None
+    if hit is None:
+        return [
+            "'## milestone' 절에 '- **움직이는 축**: <축 이름 | 없음 — 사유>' 줄이 없다 — milestone 절에 이 milestone 이 "
+            "끌어올리려는 축을 적는다(없으면 `없음 — <사유>`). 규약 정본 "
+            "the-orchestration-repo/docs/north-star-convention.md §5"
+        ]
+    value = hit.group(1).strip()
+    if not value:
+        return ["'움직이는 축' 값이 비었다 — 축 이름 또는 `없음 — <사유>` 를 적는다"]
+    if value.startswith("<") and value.endswith(">"):
+        return ["'움직이는 축' 값이 템플릿 자리표시 그대로다 — 축 이름 또는 `없음 — <사유>` 로 채운다"]
+    none_m = _AXIS_NONE_RE.match(value)
+    if none_m and not re.sub(r"^[\s—–:\-]+", "", none_m.group(1)).strip():
+        return ["'움직이는 축: 없음' 에 사유가 없다 — `없음 — <사유>` 로 적는다(레포에 축이 아직 없음·기반 정비 등)"]
+    return []
+
+
+SITE_GUIDE = "methodology/site-recreation.md"
+
+
+def site_routes(scope: str) -> tuple[bool, bool]:
+    """example-site 사이트 단위의 채집과 체험 이식. 혼합 회차는 둘 다 적용한다."""
+    collect = re.search(r"사이트(?:에서|를)?\s*(?:기법\s*)?채집|사이트\s*조각\s*채집|역설계\s*채집|ingest-branch-brief|recreation-candidates", scope)
+    replay = re.search(r"(?:사이트|섹션|페이지|통째|체험)(?:를|을)?\s*(?:(?:전체|체험|통째로)\s*)?(?:재현|이식)|재현\s*사이트\s*(?:복구|보완|수리)|사이트\s*복원|RECREATION-PROMPT", scope)
+    return bool(collect), bool(replay)
+
+
+def validate_site_plan(text: str, root: Path) -> list[str]:
+    """새 승인만 검사한다. 실행 중인 영수증의 봉인 검사는 바꾸지 않는다."""
+    if not (root / SITE_GUIDE).is_file():
+        return []
+    text = CODE_FENCE.sub("", text)
+    title = re.search(r"^#\s+(.+)$", text, re.M)
+    scope = title[1] if title else ""
+    packet = root / ".harness/fanout/branch.json"
+    if packet.is_file():
+        try:
+            data = json.loads(packet.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError) as exc:
+            return [f"사이트 작업 전달물 확인 실패: {exc}"]
+        if not isinstance(data, dict):
+            return ["사이트 작업 전달물 형식 오류"]
+        scope += f" {data.get('title')} {data.get('dod')}"
+    elif _fanout_section(text) is not None:  # 메인은 통합 계획, 각 갈래에서 검사
+        return []
+    log = DECISION_HEADING.search(text)
+    decisions = re.split(r"^##\s", text[log.end():], maxsplit=1, flags=re.M)[0] if log else ""
+    # 제목·전달물만으로 빠져나가기 전에 결정 로그의 대상과 작업 유형도 읽는다.
+    kinds = re.findall(r"(?m)^[ \t]*(?:[-*] )?사이트 작업 유형[：:][ \t]*(.+)$", decisions)
+    collect, replay = site_routes(scope + "\n" + decisions)
+    if not (collect or replay or kinds):
+        return []
+    if kinds:
+        if len(kinds) != 1 or kinds[0].strip() not in {"채집", "재현", "혼합", "후보 조사만"}:
+            return ["결정 로그에 사이트 작업 유형을 채집·재현·혼합·후보 조사만 중 하나로 적는다"]
+        kind = kinds[0].strip()
+        collect = collect or kind in {"채집", "혼합"}
+        replay = replay or kind in {"재현", "혼합"}
+    if SITE_GUIDE not in decisions:
+        return [f"결정 로그에 {SITE_GUIDE}를 적용한 대상별 절차와 선택 근거가 필요하다 (harness-plan/references/site-recreation.md)"]
+    candidate = kinds[0].strip() == "후보 조사만" if kinds else re.search(r"후보 (?:조사|검토)만", decisions)
+    if candidate:
+        if not re.search(r"구현|자산화|이식|등재|복구|복원", scope):
+            return []
+        if kinds:
+            return ["구현 범위가 포함된 계획은 사이트 작업 유형을 다시 분류한다"]
+    # 의도 인용·진행 로그·문서 링크를 실행 검증으로 세지 않는다.
+    tree = re.search(r"^##\s+(?:Step 트리|Step Tree|Steps|단계)\b[^\n]*", text, re.M | re.I)
+    body = re.split(r"^##\s", text[tree.end():], maxsplit=1, flags=re.M)[0] if tree else re.split(r"^##\s+진행 로그", text, maxsplit=1, flags=re.M)[0]
+    checks = [m[1] for m in VERIFY_LINE.finditer(body)]
+    errors = []
+    if collect:
+        if not all(any(re.search(fr"{p}(?![0-9])", line) for line in checks) for p in ("P1", "P2", "P3")):
+            errors.append("사이트 채집 Verify에 P1 페이지 지도·P2 원본 해독·P3 채택 근거 검증이 필요하다")
+        if not any("원본" in line and re.search(r"(?:같은|동일)\s*(?:입력|화면|조건)", line)
+                   and re.search(r"대조|비교|차이", line) for line in checks):
+            errors.append("사이트 채집 Verify에 원본과 자산의 같은 입력 또는 같은 화면 조건 대조가 필요하다")
+    if replay and not any("behavior-trace.cjs" in line and re.search(r"대조|비교|차이", line) for line in checks):
+        errors.append("체험 재현 Verify에 behavior-trace.cjs 정답지와 이식본 차이 검증이 필요하다")
+    return errors
+
+
 def validate(text: str, pre_approval: bool = False, plan_path: Path | None = None) -> list[str]:
     """계획 게이트 검사.
 
@@ -930,7 +1175,7 @@ def validate(text: str, pre_approval: bool = False, plan_path: Path | None = Non
     errors.extend(validate_risk(text)[0])
     status = re.search(r"^Status:\s*(.+)$", text, re.M | re.I)
     status_value = status.group(1).strip() if status else ""
-    # 실패 지점을 지목한다 (parse_dependency_value 와 같은 규율, 2026-08-01 tax-agent 마찰 #2):
+    # 실패 지점을 지목한다 (parse_dependency_value 와 같은 규율, 2026-08-01 example-project 마찰 #2):
     # 못 찾음(불릿·굵게로 쓴 Status 포함)과 값 미달을 한 메시지로 뭉개면
     # "approved 라고 적었는데 approved 아니라고 한다" 로 읽힌다.
     if not status:
@@ -1013,6 +1258,9 @@ def validate(text: str, pre_approval: bool = False, plan_path: Path | None = Non
     errors.extend(validate_destructive_declaration(text))
     errors.extend(validate_dispatch(text))
     errors.extend(validate_fanout(text))
+    errors.extend(validate_auto_own(text))
+    errors.extend(validate_pre_lane(text))
+    errors.extend(validate_moving_axis(text))
 
     supersedes = SUPERSEDES.search(text)
     if supersedes is not None and not supersedes.group(1).strip():
@@ -1037,8 +1285,13 @@ def validate(text: str, pre_approval: bool = False, plan_path: Path | None = Non
             errors.append("decision log must declare '- status: resolved' or '- status: none-required'")
         if UNRESOLVED.search(body):
             errors.append("decision log contains an unresolved decision")
+    if pre_approval:
+        errors.extend(validate_verify_prose_dir(text))
+        errors.extend(validate_full_suite_seat(text))
     if pre_approval and plan_path is not None:
-        errors.extend(validate_verify_targets(text, plan_repo_root(plan_path)))
+        root = plan_repo_root(plan_path)
+        errors.extend(validate_verify_targets(text, root))
+        errors.extend(validate_site_plan(text, root))
     return errors
 
 

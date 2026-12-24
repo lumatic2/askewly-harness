@@ -57,6 +57,14 @@ SOURCES = [
 
 # ── 제외 — 개인 인프라 없이는 동작하지 않는 파일 ─────────────────────────
 EXCLUDE = {
+    "harness-plan/references/approval.md",      # external session launcher
+    "harness-plan/references/fanout.md",
+    "harness-plan/references/branch-procedure.md",
+    "harness-plan/references/site-recreation.md",
+    "harness-run/scripts/test_lane_check.py",  # require external worktree tools
+    "harness-run/scripts/test_ownership_request.py",
+    "harness-run/scripts/test_site_completion.py",
+    "session-end/references/checks.md",         # private data repositories
     "harness-run/references/fanout.md",          # orca fan-out 절차 (개인 오케스트레이션)
     "harness-run/scripts/spawn_chain.py",        # Orca 워크트리 스폰 (개인 오케스트레이션)
     "harness-run/scripts/sync_stop_gate.py",     # 텔레그램 동기 정지 relay
@@ -76,6 +84,9 @@ EXCLUDE = {
 }
 # 접두사 단위 제외 — 디렉터리째 개인 자산인 것
 EXCLUDE_PREFIX = (
+    "harness-run/hooks/",  # host integrations, not the bundled state module
+    "harness-run/scripts/fixtures/",  # internal plans
+
     "harness-bootstrap/design-pack/",  # Askewly Design 개인 디자인 시스템 (node_modules 포함)
 )
 
@@ -85,7 +96,7 @@ EXCLUDE_PREFIX = (
 #   Claude Code: 스킬 본문의 ${CLAUDE_PLUGIN_ROOT} 를 실제 경로로 바꿔 준다.
 #   Codex: 바꿔 주지 않는다 → 셸에서 빈 값으로 풀리고, 플러그인 캐시에서 찾는다.
 PLUGIN_ROOT_LINE = (
-    'ASKEWLY_ROOT="${CLAUDE_PLUGIN_ROOT}"; [ -d "$ASKEWLY_ROOT/skills" ] || '
+    'ASKEWLY_ROOT="$(set +u; printf "%s" "${CLAUDE_PLUGIN_ROOT}")"; [ -n "$ASKEWLY_ROOT" ] && [ -d "$ASKEWLY_ROOT/skills" ] || '
     'ASKEWLY_ROOT="$(ls -d "${CODEX_HOME:-$HOME/.codex}"/plugins/cache/*/askewly/*/ 2>/dev/null | sort -V | tail -1)"; '
     '[ -d "${ASKEWLY_ROOT%/}/skills" ] || echo "askewly 플러그인 설치 위치를 못 찾았다 — 플러그인이 설치됐는지 확인하라" >&2'
 )
@@ -134,10 +145,8 @@ P = [
     ("harness-plan/SKILL.md",
      r", packet 은 `agent-orchestration/harness/scripts/codex_spawn_adapter\.py`",
      "", 1),
-    # harness-plan elicit 출처 줄: 개인 레포 경로 제거 (외부 원저작 표기는 보존)
     ("harness-plan/references/elicit.md",
-     r"\(2026-07-24 열람, agent-orchestration `harness/`\)",
-     "(2026-07-24 열람)", 1),
+     r"\(2026-07-24 열람 · 지금 클론은 .*?\)", "(2026-07-24 열람)", 1),
     # harness-run: 단독 배차 하한 정본 경로 → 일반화
     ("harness-run/SKILL.md",
      r"정본 `~/projects/agent-orchestration/context/delegation\.md` 「단독 배차 하한」",
@@ -146,10 +155,6 @@ P = [
     ("harness-run/SKILL.md",
      r"\*\*공유 레포\(custom-skills·agent-orchestration 등\)에서는",
      "**공유 레포(여러 세션이 함께 쓰는 레포)에서는", 1),
-    # harness-done: 마커 정본 경로 일반화 (마커 불변 경고 자체는 보존)
-    ("harness-done/SKILL.md",
-     r"`agent-orchestration/harness/scripts/init-ai-readiness\.sh` 가 찍는 것이 정본",
-     "번들 `init-ai-readiness.sh` 가 찍는 것이 정본", 1),
     # harness-bootstrap: 엔진 탐색 사슬 재작성 — 공개판은 스크립트를 번들하므로
     # 번들 경로가 1순위, 외부 체크아웃($AO_ROOT)은 opt-in 폴백
     ("harness-bootstrap/SKILL.md",
@@ -171,24 +176,143 @@ P = [
     # harness-done: 개인 vault 경로 조각 제거
     ("harness-done/bin/retire_check.py", r'"40-Logs/", ', "", 1),
     # 워크트리 규약 문서 이름(orca.md) 일반화 — 주석·메시지 문자열만
-    ("harness-run/scripts/check_worktree_scope.py", r"`?orca\.md`?(?= §)", "워크트리 규약", 3),
-    ("harness-run/scripts/roadmap_sync.py", r"orca\.md(?= §)", "워크트리 규약", 2),
+    ("harness-run/scripts/check_worktree_scope.py", r"`?context/orca/worktree-lifecycle\.md`?(?= §)", "워크트리 규약", 3),
+    ("harness-run/scripts/roadmap_sync.py", r"context/orca/worktree-lifecycle\.md(?= §)", "워크트리 규약", 2),
     # session-end: Orca 프로젝트 그룹 서사 일반화
     ("session-end/bin/roadmap_parse.py", r"Orca 프로젝트 그룹으로", "다른 계층 정본으로", 1),
-    # session-end: 개인 데이터 레포 점검 절(§2)과 Orca 새 세션 발사 절(§3b) 제거
-    ("session-end/SKILL.md",
-     r"## 2\. 데이터 레포 점검[\s\S]*?(?=^## 3\.)", "", 1),
-    ("session-end/SKILL.md",
-     r"## 3b\. 새 세션 발사[\s\S]*?(?=^## 4\.)", "", 1),
-    # session-end: 저널 경로 env 화 + 개인 vault 명칭 제거
-    ("session-end/SKILL.md", r"`?~/vault/40-Logs(/YYYY-MM-DD\.md)?`?",
-     "`$HARNESS_JOURNAL_DIR`", 1),
-    ("session-end/SKILL.md", r"vault 40-Logs", "저널", 1),
-    ("session-end/SKILL.md", r"\bvault\b", "저널", 1),
+    # Resolve validators against this plugin, even when other versions are installed.
+    ("harness-run/scripts/validate_plan_gate.py",
+     r'        for base in \(home / "\.claude"[\s\S]*?return home / "\.claude".* / tail$',
+     '        return Path(__file__).resolve().parent / tail', 1),
+    ("harness-run/scripts/approve_harness_plan.py",
+     r'        Path.home\(\) / "\.(?:codex|claude)" / "skills" / .*\n', "", 2),
+    ("harness-run/scripts/harness_work_state.py",
+     r'    for base in \(Path.home\(\) / "\.codex"[\s\S]*?^    return None$',
+     """    import importlib.util
+    candidate = Path(__file__).resolve().with_name("validate_plan_gate.py")
+    spec = importlib.util.spec_from_file_location("_harness_plan_gate", candidate)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module""", 1),
+    ("harness-run/scripts/harness_work_state.py",
+     r'~/.<claude\|codex>/skills/harness-run/scripts/', '$HARNESS_SCRIPTS/', 1),
+    ("harness-run/scripts/test_harness_work_state.py",
+     r'^def test_resume_triggers_chain_handoff[\s\S]*?(?=^def test_next_chained_exit_1)',
+     "", 1),  # host-only notification tests
+]
+
+# Apply after plugin path resolution. Keep workstation-only commands out of the workflow.
+PLAN, RUN, DONE, END = (name + "/SKILL.md" for name in
+                        ("harness-plan", "harness-run", "harness-done", "session-end"))
+PUBLIC_DOCS = [
+    (file, r"^## 종료 전 확인[\s\S]*?(?=^# /harness-)", "", 1)
+    for file in (PLAN, RUN, DONE)
+] + [
+    (file, r"^> 런타임별 도구[\s\S]*", "사용자 결정은 현재 런타임에서 직접 묻는다. 전용 검토자가 없으면 별도 검토가 필요한지 사용자에게 확인한다.\n", 1)
+    for file in (PLAN, RUN, DONE)
+] + [
+    (file, r"^[a-z-]+ 사이트.*\n", "", 1) for file in (PLAN, RUN)
+] + [
+    (PLAN, r"^\*\*제시\*\*.*$", "**제시** — 실행 저장소, 목표, 단계와 검증 방법, 병렬 작업, 위험과 감사 범위를 요약한 뒤 승인을 기다린다.", 1),
+    (PLAN, r"·`## 갈래 목록` — 갈래 행을.*?\)", ")", 1),
+    (PLAN, r"\(2026-12-05 .*? M24 .*?$", "", 1),
+    ("harness-plan/references/elicit.md", r"^- \*\*`plan-verifier` 정의[\s\S]*",
+     "독립적인 검토 수단이 없으면 사용자에게 알린다. 스스로 쓴 계획을 독립 검증으로 기록하지 않는다.\n", 1),
+    ("harness-plan/templates/PLAN_TEMPLATE.md", r"^> \*\*`Commit:` 필드.*\n", "", 1),
+    ("harness-plan/templates/PLAN_TEMPLATE.md", r"^- \*\*실행 모델.*$",
+     "- **실행 모델**: {사용할 모델과 선택 근거}", 1),
+    (RUN, r" 갈래 알림\(READY.*$", "", 1),
+    (RUN, r"절차 정본 `references/fanout.md`\.", "병렬 실행이 불가능하면 순서대로 실행하고 기록한다.", 1),
+    (RUN, r" agent-orchestration·custom-skills 는 커밋 훅이.*$", "", 1),
+    (RUN, r"^- 커밋은 step 마다.*$", "- 단계별로 커밋한다. 원격 전송은 사용자 승인 후에만 한다.", 1),
+    (DONE, r"^4\. \*\*마감 감사.*$", "4. **마감 감사** — 계획에 감사가 있으면 완료 노트를 쓴 뒤 독립 검토를 받는다. 검토자가 없으면 사용자와 감사 방법을 정하고, 검토 전에는 닫지 않는다.", 1),
+    ("harness-bootstrap/SKILL.md", r"^운영 규칙 포인터.*$", "계획과 실행, 마감은 함께 설치한 세 스킬을 따른다.", 1),
+    ("harness-bootstrap/SKILL.md", r"^디자인은 사용자.*$", "디자인 작업은 사용자 요청이 있을 때 별도로 진행한다.", 1),
+    ("session-end/tests/test_resource_lifecycle.py",
+     r'^@pytest.mark.parametrize\("runtime"[\s\S]*?(?=^@pytest.mark.skipif)', "", 1),
+    ("harness-run/scripts/test_harness_work_state.py",
+     r"^    approver = \(\n        Path.home\(\)[\s\S]*?(?=^    import importlib.util)",
+     '    approver = Path(__file__).with_name("approve_harness_plan.py")\n', 1),
+    (END, r"^`HANDOFF.md` 는 세션 간 인계 문서다.*$",
+     "시작할 때 저장소의 `HANDOFF.md`를 읽는다. 다음 세션이 바로 할 일과 날짜를 기다릴 일을 구분한다.", 1),
+    (END, r"^## 3\. HANDOFF.md.*$", "## HANDOFF.md 갱신", 1),
+    (END, r" --pull <<'IN'", " <<'IN'", 1),
+    (RUN, r"^- \*\*마지막 step 끝 재확인\*\*: ",
+     "- **마지막 step 끝 재확인**: 승인된 계획의 검증 명령과 실행 대상 코드를 먼저 확인한다. 재실행에 외부 전송이나 삭제가 포함되면 사용자 승인을 기다린다. 종료 코드가 0이어도 출력에서 실패와 미확인 항목을 확인한다. ", 1),
+    (PLAN, r"harness-run/references/fanout\.md", "harness-run/SKILL.md", 1),
+    ("harness-run/scripts/test_validate_plan_gate.py",
+     r"cargo test -p askda --test care", "cargo test -p example --test care", 1),
+    ("session-end/tests/test_resources.py", r'^    token = "not-[a-z-]+"$',
+     '    token = "test-marker-" + str(time.monotonic_ns())', 1),
+    ("harness-run/scripts/test_validate_plan_gate.py",
+     r'^assert plan_repo_root\(Path\(__file__\)\) == Path\(__file__\).resolve\(\).parents\[3\]$',
+     """with tempfile.TemporaryDirectory() as checkout:
+    repo = Path(checkout).resolve()
+    (repo / ".git").mkdir()
+    assert plan_repo_root(repo / "plans" / "sample.md") == repo""", 1),
+    # Never execute commands from a tracked document by default.
+    ("session-end/bin/handoff_merge.py", r'^    ap.add_argument\("--pull"',
+     '    ap.add_argument("--run-waits", action="store_true", help="Run reviewed due Python commands")\n    ap.add_argument("--pull"', 1),
+    ("session-end/bin/handoff_merge.py", r"wake_waits\(root, path, today, ops\)",
+     "wake_waits(root, path, today, ops, args.run_waits)", 1),
+    ("session-end/bin/handoff_merge.py", r"def wake_waits\(root: Path, path: Path, today: dt.date, ops: Ops\)",
+     "def wake_waits(root: Path, path: Path, today: dt.date, ops: Ops, run_waits=False)", 1),
+    ("session-end/bin/handoff_merge.py", r"        cmds = RUN_RE.findall\(text\)",
+     """        cmds = RUN_RE.findall(text)
+        if cmds and not run_waits:
+            notes.append(f"실행 보류: {d.isoformat()} — 명령 검토 후 --run-waits")
+            continue""", 1),
+    ("session-end/tests/test_handoff_merge.py",
+     r'    r = _run\(root, "t", ""\)(?=\n    assert r.returncode == 0, r.stdout \+ r.stderr\n    text = .*\n    assert .*\n    todo = .*깬 일 결과 판정)',
+     """    held = _run(root, "t", "")
+    assert held.returncode == 0 and not (root / "research").exists()
+    assert "python scripts/m.py" in (root / "HANDOFF.md").read_text(encoding="utf-8")
+    r = _run(root, "t", "", "--run-waits")""", 1),
+    ("session-end/tests/test_handoff_merge.py",
+     r'    _handoff_with_wait\(root, "\\n".join\(waits\)\)\n    r = _run\(root, "t", ""\)',
+     '    _handoff_with_wait(root, "\\n".join(waits))\n    r = _run(root, "t", "", "--run-waits")', 1),
+    (END, r"^\| 날짜가 되면 재는 일.*$",
+     "| 측정 명령이 있는 일 | 실행할 명령과 날짜를 기록한다 | 기본은 보류다. 모든 대상 명령과 스크립트를 검토하고 사용자가 승인한 경우에만 병합 시 `--run-waits`를 붙인다. |", 1),
+    (PLAN, r"^3\. \*\*아는 것부터[\s\S]*?(?=^## 2\.)", "3. 저장소의 선행 작업과 결정 기록을 찾고 근거를 적는다.\n\n", 1),
+    (PLAN, r"^\*\*펼치는 계획[\s\S]*?(?=^리프 판정)", "공개판은 한 체크아웃에서 진행한다. 작업을 나누면 각 단계의 파일과 의존성을 적는다.\n\n", 1),
+    (PLAN, r"^- \*\*펼친 계획이면.*\n", "", 1),
+    (PLAN, r"^\*\*실행 모델은[\s\S]*?(?=^\*\*제시)", "실행 모델은 사용 가능한 모델 중에서 고른다.\n\n", 1),
+    (PLAN, r" 펼친 계획이면 `--fanout.*$", "", 1),
+    (PLAN, r"^3\. \*\*승인어로[\s\S]*?(?=^미해결)", "3. 승인한 범위만 실행한다. 새 세션은 사용자가 직접 열고 승인 기록을 확인한 뒤 이어간다.\n\n", 1),
+    ("harness-plan/templates/PLAN_TEMPLATE.md", r"^## 갈래 전 main 선행[\s\S]*?(?=^## 재생성 장벽)", "", 1),
+    ("harness-plan/templates/PLAN_TEMPLATE.md", r"^- \*\*표면 검사\*\*.*\n", "", 1),
+    (RUN, r"^## 펼친 계획[\s\S]*?(?=^## 막힘)", "", 1),
+    (RUN, r"^0\. \*\*가진 것을.*$", "0. 이전 작업과 프로젝트 문서에서 같은 문제를 찾는다.", 1),
+    (DONE, r"^   - 경계·소관 정본.*\n", "", 1),
+    (DONE, r"^   - 축 5개.*$", "   - 완료 조건, 규약, 문서와 구현의 일치, 실제 호출 경로, 관련 저장소를 대조한다.", 1),
+    (DONE, r"^   - \*\*워커 회고[\s\S]*?(?=^   - 이 milestone)", "   - 위임했다면 작업자가 남긴 우려와 검증 결과를 확인한다.\n", 1),
+    (DONE, r"^6\. \*\*연쇄[\s\S]*?(?=^\*\*high-risk)", "6. 후속 작업이 승인 범위에 포함되는지 확인하고, 새 목표는 별도로 승인받는다.\n\n", 1),
+    (DONE, r"^## 펼친 계획[\s\S]*?(?=^## 중단 종결)", "", 1),
+    (END, r"^description: >-\n[\s\S]*?(?=^allowed-tools:)", "description: 세션을 마치거나 중간 저장할 때 저장소의 HANDOFF.md에 완료 근거와 남은 일을 병합한다.\n", 1),
+    (END, r"^세션을 마무리한다.*$", "사용자가 중간 저장을 요청하면 기록 후 작업을 계속한다.", 1),
+    (END, r"^HANDOFF 기록처[\s\S]*?(?=^## HANDOFF\.md 갱신)", "작업 저장소에서 상태와 최신 커밋을 확인한다.\n\n", 1),
+    (END, r"^커밋\+push 는[\s\S]*", """인계 항목과 변경 파일을 검토한다. 다음 명령은 로컬에만 커밋한다.
+
+```bash
+bash "$SE_BIN/handoff_commit.sh" --root "$HARNESS_ROOT" --no-push
+```
+
+원격 전송은 사용자 승인 후에만 한다. 남은 일, 커밋, 검증 결과와 전송 여부를 보고한다.
+""", 1),
+    (END, r"^\| \*\*쓰지 않는다\*\*.*\n", "", 1),
+    ("harness-bootstrap/SKILL.md", r" 쓴 뒤 `python ~/projects/.*$", " 승인된 문구와 축 이름을 대조한다.", 1),
+    ("harness-bootstrap/SKILL.md", r"^- \*\*규약 정본\*\*.*\n", "", 1),
 ]
 
 # 전 파일 공통 마무리 치환 — 파일별 규칙이 놓친 서사적 언급을 일반화한다.
 GLOBAL_P = [
+    (r"\b(?:askewly-data[\w-]*|[\w-]+-portfolio|[\w-]+-accounting|[\w-]+-liar-bot|[\w-]+-usage-widget|[\w-]+-ax|tax-\w+|(?:aws|ai)-guide|law-mcp)\b", "example-project"),
+    (r"`~/projects/agent-orchestration/[^`]+`|`context/delegation\.md`", "프로젝트 규약"),
+    (r"custom-skills", "스킬 원본"),
+    (r"/askewly-design", "디자인"),
+    (r"\bui-dictionary\b", "example-site"),
+    (r"\bknowledge-graph\b", "example-graph"),
+    (r"discord-agents", "example-bot"),
     (r"harness-engineering", "the-source-repo"),
     (r"agent-orchestration", "the-orchestration-repo"),
     (r"second-brain", "the-notes-repo"),
@@ -216,6 +340,7 @@ LEAK_PATTERNS = [
     r"~/vault|40-Logs|\"vault\"",
     r"upstage",
     r"spawn_chain|sync_stop_gate|update_evidence_ledger",
+    r"\b(?:askda|askco)\b",
 ]
 # 개인 배선이 아닌 공개 정보 — 이 레포 주소와, 따옴표·공백으로 끝나는 계정 주소만.
 # 같은 계정의 다른 레포 주소는 허용하지 않는다.
@@ -265,7 +390,7 @@ def apply_patches(blobs: dict[str, bytes]) -> list[str]:
     """파일별 규칙 → 전역 규칙 순서로 치환. 못 문 규칙은 실패로 처리."""
     failures: list[str] = []
     patched: set[str] = set()
-    for rel, pat, repl, min_hits in P + PLUGIN_P:
+    for rel, pat, repl, min_hits in P + PLUGIN_P + PUBLIC_DOCS:
         if rel not in blobs:
             failures.append(f"규칙 대상 없음: {rel}")
             continue
@@ -402,7 +527,7 @@ def main() -> int:
     current: dict[str, bytes] = {}
     if OUT.exists():
         for p in OUT.rglob("*"):
-            if p.is_file():
+            if p.is_file() and not (p.suffix == ".pyc" and p.parent.name == "__pycache__"):
                 current[p.relative_to(OUT).as_posix()] = p.read_bytes()
 
     added = sorted(set(wanted) - set(current))

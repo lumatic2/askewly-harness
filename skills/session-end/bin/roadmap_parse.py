@@ -17,7 +17,7 @@ ATTR_RE = re.compile(r'(\w+)="([^"]*)"')
 HEADING_RE = re.compile(r"^#{2,4}\s+(?P<title>.+?)\s*$")
 # milestone 제목을 heading 이 아니라 굵은 줄로 쓰는 레포가 있다 (2026-08-17
 # `check_generated_view.py` 적발: `toolshelf` 8건 `- **M9 · …** — 꼬리`,
-# `knowledge-graph` 2건 `**M6 — …**`). heading 만 보면 그 10건이 title=None 이 돼
+# `example-graph` 2건 `**M6 — …**`). heading 만 보면 그 10건이 title=None 이 돼
 # 화면에 id 로만 뜬다. 굵은 *필드 이름* 은 제목이 아니므로 걸러 낸다.
 BOLD_TITLE_RE = re.compile(r"^\s*(?:-\s*)?\*\*(?P<title>.+?)\*\*\s*(?P<tail>.*)$")
 BOLD_TITLE_STOPWORDS = {
@@ -69,7 +69,7 @@ def parse_roadmap(path):
             continue
         # 마커 모양의 **첫 줄이 판정한다.** 해제문이면 거기서 멈춘다 — 이어서 찾으면
         # 그 아래 보존해 둔 옛 선언을 살아 있는 것으로 줍는다(2026-08-15 실측:
-        # `luma3-portfolio` 은 3행이 해제, 6행이 "(이하 PARK 기록 — 동결 보존)" 아래의 옛 선언).
+        # `example-project` 은 3행이 해제, 6행이 "(이하 PARK 기록 — 동결 보존)" 아래의 옛 선언).
         # 해제문 = 취소선으로 시작하거나, 콜론 앞 머리에 「해제」가 있는 줄.
         if content.startswith("~~") or "해제" in content.split(":", 1)[0]:
             break
@@ -80,7 +80,7 @@ def parse_roadmap(path):
         end = marks[idx + 1][0] if idx + 1 < len(marks) else len(lines)
         # 다음 마커가 없으면 블록이 파일 끝까지 늘어나, 그 아래 있는 상위 절 제목을
         # 이 milestone 의 제목으로 주워 온다 (2026-08-16 실측: `toolshelf` 의 M9 가
-        # 「Next Candidates」로, `knowledge-graph` 의 마지막 마커가 「Closed Horizon」
+        # 「Next Candidates」로, `example-graph` 의 마지막 마커가 「Closed Horizon」
         # 으로 표시됐다 — id 는 멀쩡한데 화면 이름만 거짓이었다).
         # milestone 제목은 플릿 전수에서 `###` 이므로(265건 vs `##` 2건, 그 2건이
         # 정확히 이 버그다) 레벨 2 제목을 블록 경계로 삼는다.
@@ -168,8 +168,8 @@ DECISION_QUEUE_DAYS = 30
 # 레포 단위 동결 선언 — ROADMAP 첫 마커 이전 머리말에 쓴다. 예: `> **PARK (2026-07-03)**: ...`
 PARK_RE = re.compile(r"\bPARK\b|동결|휴면", re.I)
 # ⚠ 위 PARK_RE 는 **단어 등장**을 잡는다 — 선언 판정에 그대로 쓰면 안 된다.
-# 2026-08-15 M8 실측 오검출 3건: `law-mcp`(본문의 "기록 동결") · `ai-guide`("PARK 해제") ·
-# `luma3-portfolio`(취소선 친 옛 선언). 선언은 인용문 내용이 마커로 **시작**해야 한다.
+# 2026-08-15 M8 실측 오검출 3건: `example-project`(본문의 "기록 동결") · `example-project`("PARK 해제") ·
+# `example-project`(취소선 친 옛 선언). 선언은 인용문 내용이 마커로 **시작**해야 한다.
 PARK_DECL_RE = re.compile(r"^[*~\s]*(?:\bPARK\b|동결|휴면)", re.I)
 # milestone 단위 보류 선언 — `- Status: [ ] **보류(2026-07-12)** — 사용자 결정: ...`
 HOLD_RE = re.compile(r"보류|\bHOLD\b|\bPARK\b|\bdeferred\b|이월", re.I)

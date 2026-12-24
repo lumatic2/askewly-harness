@@ -2,8 +2,8 @@
 """완료 노트 §3 의 기계 사실 줄을 HEAD 기준으로 생성한다 (2026-11-16).
 
 30일 마감 감사의 막는 지적 225건 중 141건이 노트를 손으로 쓰다 생긴 오류였다(수치 불일치·
-낡은 커밋 기준 증거·마감 기록 누락 — custom-skills `changesets/20261113-audit-third-batch.md`).
-커밋 범위·HEAD·커밋 수·트리 상태·스위트 기록·changeset·산출물 추적 여부는 기계가 아는 값이라
+낡은 커밋 기준 증거·마감 기록 누락 — 스킬 원본 `changesets/20261113-audit-third-batch.md`).
+커밋 범위·HEAD·커밋 수·트리 상태·산출물 추적 여부는 기계가 아는 값이라
 모델이 옮겨 적지 않고 이 스크립트가 쓴다. 판단 줄(실표면·재현·리뷰·감사·구현됨·미검증)은
 모델이 쓴다.
 
@@ -13,26 +13,18 @@
 
 Usage:
   report_evidence.py --root <레포> --base <milestone 시작 직전 커밋> [--plan <계획서>]
-                     [--changeset <경로> ...] [--write <완료 노트>]
+                     [--write <완료 노트>]
 
-exit: 0 = 문제 없음 / 1 = 블록에 경고가 있음(미커밋·스위트 미통과·추적 안 된 산출물) / 2 = 사용법·git 오류
+exit: 0 = 문제 없음 / 1 = 블록에 경고가 있음(미커밋·추적 안 된 산출물) / 2 = 사용법·git 오류
 """
 
 from __future__ import annotations
 
 import argparse
-import json
 import re
 import subprocess
 import sys
 from pathlib import Path
-
-# 같은 폴더의 suite_gate — 스크립트 실행·테스트·report_close 어느 경로로 불려도 한 번만 가져온다
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-try:
-    import suite_gate  # noqa: E402
-finally:
-    sys.path.pop(0)
 
 START = "<!-- 자동 증거 시작: report_evidence.py 가 쓴다 — 손으로 고치지 말고 다시 돌린다 -->"
 END = "<!-- 자동 증거 끝 -->"
@@ -52,7 +44,14 @@ def git(root: Path, *args: str) -> str | None:
 
 
 def tracked(root: Path, rel: str) -> bool:
+    # 이웃 레포의 계획 산출물은 소유 레포의 인덱스를 대조한다.
+    parts = Path(rel).parts
+    if len(parts) >= 3 and parts[0] == ".." and ".." not in parts[1:]:
+        sibling = root.parent / parts[1]
+        if (sibling / ".git").exists() and sibling.resolve().parent == root.parent.resolve():
+            root, rel = sibling, Path(*parts[2:]).as_posix()
     return bool((git(root, "ls-files", "--", rel) or "").strip())
+
 
 
 def ignored(root: Path, rel: str) -> bool:
@@ -66,33 +65,9 @@ def ignored(root: Path, rel: str) -> bool:
 
 
 def harness_state(path: str) -> bool:
-    """하네스가 스스로 쓰는 상태 경로(`.harness/` 아래 전부). suite_gate 가 증거 생성보다 먼저 돌아
+    """하네스가 스스로 쓰는 상태 경로(`.harness/` 아래 전부). 하네스 도구가 증거 생성 전후로 계속 써
     이 경로의 미커밋은 구조적으로 사라질 수 없어 미커밋 경고에서 뺀다."""
     return path == ".harness" or path.startswith(".harness/")
-
-
-def suite_line(root: Path, head: str) -> tuple[str, bool]:
-    try:
-        rec = json.loads((root / ".harness" / "suite-gate.json").read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return "기록 없음 — `suite_gate.py` 를 먼저 돌린다", False
-    status, rec_head = rec.get("status"), str(rec.get("head") or "")
-    # 덮음 판정은 suite_gate.record_scope 한 곳에만 둔다(M28 D10) — 같은 커밋이거나 기록 파일만 바뀐 커밋이면 덮인다
-    covered, why = suite_gate.record_scope(root, head, record=rec)
-    if not covered:
-        return f"다른 커밋의 기록({rec_head[:9]}, {why}) — 다시 돌린다", False
-    note = "" if why == "같은 커밋" else f"; {why}"
-    elapsed = rec.get("elapsed_seconds")
-    took = f", {elapsed:.0f}초" if isinstance(elapsed, (int, float)) else ""
-    if status == "pass":
-        return f"통과 — `{rec.get('command')}` (HEAD {head[:9]}{took}{note})", True
-    if status == "none":
-        return f"없음 — {rec.get('reason')}{note}", True
-    if status == "waived":
-        return f"waived — {rec.get('reason')}{note}", True
-    if status == "running":
-        return "실행 중이거나 중단된 기록 — 스위트가 끝난 뒤 다시 생성한다", False
-    return f"실패 — `{rec.get('command')}` exit {rec.get('exit_code')}", False
 
 
 def plan_files(plan: Path) -> tuple[int, list[str]]:
@@ -134,7 +109,7 @@ def build(root: Path, base: str, plan: Path | None, changesets: list[str], repor
             report_rel = None
     dirty = []
     # --untracked-files=all: 추적 안 된 새 폴더를 `archive/` 로 접지 않고 파일 단위로 받아야 노트 자신을 뺄 수 있다
-    for ln in (git(root, "status", "--porcelain", "--untracked-files=all") or "").splitlines():
+    for ln in (git(root, "--no-optional-locks", "status", "--porcelain", "--untracked-files=all") or "").splitlines():
         path = ln[3:].strip().strip('"')
         if path and path != report_rel and not harness_state(path):
             dirty.append(path)
@@ -145,16 +120,7 @@ def build(root: Path, base: str, plan: Path | None, changesets: list[str], repor
     else:
         lines.append("- 트리: 깨끗 (노트 파일 제외)")
 
-    text, ok = suite_line(root, head)
-    lines.append(f"- 스위트 기록: {text}")
-    if not ok:
-        warnings.append("스위트")
-
-    for cs in changesets:
-        state = "git 추적" if tracked(root, cs) else ("있음·추적 안 됨" if (root / cs).exists() else "없음")
-        lines.append(f"- changeset: `{cs}` ({state})")
-        if state != "git 추적":
-            warnings.append(f"changeset {cs}")
+    # M33 step-3: changeset 은 더 요구하지 않는다 — `changesets` 인자는 옛 호출을 깨지 않으려 받기만 하고 검사하지 않는다.
 
     if plan is not None:
         steps, paths = plan_files(plan)
@@ -210,9 +176,11 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--root", type=Path, default=Path("."))
     p.add_argument("--base", required=True, help="milestone 시작 직전 커밋")
     p.add_argument("--plan", type=Path)
-    p.add_argument("--changeset", action="append", default=[])
+    p.add_argument("--changeset", action="append", default=[], help="무시된다(M33 — changeset 추적 검사 은퇴). 옛 호출 호환용")
     p.add_argument("--write", type=Path, help="완료 노트 — 블록을 넣거나 갈아끼운다")
     a = p.parse_args(argv)
+    if a.changeset:
+        print("--changeset 은 M33 부터 무시된다", file=sys.stderr)
     root = a.root.resolve()
     plan = a.plan if a.plan is None or a.plan.is_absolute() else root / a.plan
     report = a.write if a.write is None or a.write.is_absolute() else root / a.write

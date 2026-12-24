@@ -98,6 +98,8 @@ class Checklist:
     # 지금 **동시에** 착수 가능한 미완 leaf 들 (2026-07-23 OI2). 그래프가 없거나 깨졌으면
     # 빈 목록이고, 그때 `next_task_label` 이 텍스트 순서의 첫 미완 leaf 로 폴백한다.
     ready_labels: tuple[str, ...] = ()
+    # 사용자가 만들지 않기로 한 step — completed·remaining·total 어디에도 세지 않는다(`excluded_steps`).
+    excluded: tuple[str, ...] = ()
 
 
 def read_json(path: Path) -> Any | None:
@@ -167,28 +169,50 @@ def _load_plan_gate():
 
     못 찾으면 `None` — 소비자는 텍스트 순서로 폴백한다. 훅은 import 실패로 죽지 않는다.
     """
-    for base in (Path.home() / ".codex", Path.home() / ".claude"):
-        # 2026-07-23 재조립 P5: 기계장치 정본은 harness-run 스킬 scripts/ (구 harness 은퇴)
-        candidate = base / "skills" / "harness-run" / "scripts" / "validate_plan_gate.py"
-        if not candidate.is_file():
-            continue
-        try:
-            import importlib.util
+    import importlib.util
+    candidate = Path(__file__).resolve().with_name("validate_plan_gate.py")
+    spec = importlib.util.spec_from_file_location("_harness_plan_gate", candidate)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
-            spec = importlib.util.spec_from_file_location("_harness_plan_gate", candidate)
-            module = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(module)  # type: ignore[union-attr]
-            if hasattr(module, "derive_waves"):
-                return module
-        except Exception:
-            continue
-    return None
+
+# id 전체를 읽는다(`step-14a`·`step-1.5`) — 숫자까지만 읽으면 14a·14b·14c 가 한 단계로 뭉친다.
+STEP_ID = r"step-\d+(?:[A-Za-z0-9._-]*[A-Za-z0-9])?"
 
 
 def leaf_id_of(label: str) -> str | None:
-    """`**step-2 — slug**` 같은 체크박스 라벨에서 leaf id 를 뽑는다."""
-    match = re.search(r"step-\d+", label or "")
-    return match.group(0) if match else None
+    """`**step-2 — slug**` 같은 체크박스 라벨의 제 id — 라벨 중간에 언급된 다른 step 은 읽지 않는다."""
+    match = re.match(rf"\W*({STEP_ID})", label or "")
+    return match.group(1) if match else None
+
+
+# 사용자가 만들지 않기로 한 step (2026-12-22 example-project M8). 승인된 본문과 체크박스는 그대로 두고 봉인 밖인
+# `## 진행 로그` 에 이 한 줄을 남긴다. 사용자 말과 날짜가 없는 줄은 세지 않는다 — 에이전트가 제 판단으로 빼고
+# 닫는 길을 막는다. 되돌리기는 그 줄을 지우는 것이다.
+EXCLUDED_STEP_LINE = "- 제외 step-N: “<사용자 말 그대로>” — 사용자 YYYY-MM-DD"
+EXCLUDED_STEP_RE = re.compile(
+    rf"- 제외 ({STEP_ID})\s*:\s*(?:“\s*([^”\s][^”]*)”|\"\s*([^\"\s][^\"]*)\"|「\s*([^」\s][^」]*)」)"
+    r"\s*(?:—|-)\s*사용자 \d{4}-\d{2}-\d{2}")
+
+
+def excluded_steps(text: str) -> dict[str, str]:
+    """사용자가 뺀 step id → 그때 한 말. 체크된 step 은 만든 것이므로 넣지 않는다."""
+    found: dict[str, str] = {}
+    done: set[str | None] = set()
+    in_log = False
+    for line in text.splitlines():
+        heading = parse_level_two_heading(line)
+        if heading is not None:
+            in_log = _heading_is(heading, "진행 로그")
+            continue
+        checkbox = parse_top_level_checkbox(line)
+        if checkbox is not None and checkbox[0]:
+            done.add(leaf_id_of(checkbox[1]))
+        match = EXCLUDED_STEP_RE.match(line) if in_log else None
+        if match:
+            found[match.group(1)] = next(words for words in match.groups()[1:] if words).strip()
+    return {step: words for step, words in found.items() if step not in done}
 
 
 def plan_ready_leaves(plan_path: Path, done_ids: set[str]) -> list[str]:
@@ -227,11 +251,16 @@ def plan_ready_leaves(plan_path: Path, done_ids: set[str]) -> list[str]:
 
 def get_plan_checklist(plan_path: Path) -> Checklist:
     try:
-        lines = plan_path.read_text(encoding="utf-8", errors="replace").splitlines()
+        text = plan_path.read_text(encoding="utf-8", errors="replace")
     except OSError:
         return Checklist(completed=0, remaining=0, total=0, next_task_label=None)
+    lines = text.splitlines()
+    dropped = excluded_steps(text)
+    excluded: list[str] = []
 
-    has_counted_sections = any(parse_level_two_heading(line) in COUNTED_HEADINGS for line in lines)
+    has_counted_sections = any(
+        (h := parse_level_two_heading(line)) is not None and any(_heading_is(h, c) for c in COUNTED_HEADINGS)
+        for line in lines)
     in_counted_section = not has_counted_sections
     completed = 0
     remaining = 0
@@ -240,7 +269,7 @@ def get_plan_checklist(plan_path: Path) -> Checklist:
     for line in lines:
         heading = parse_level_two_heading(line)
         if heading is not None:
-            in_counted_section = heading in COUNTED_HEADINGS
+            in_counted_section = not has_counted_sections or any(_heading_is(heading, c) for c in COUNTED_HEADINGS)
             continue
         if not in_counted_section:
             continue
@@ -248,18 +277,58 @@ def get_plan_checklist(plan_path: Path) -> Checklist:
         if checkbox is None:
             continue
         is_checked, label = checkbox
+        leaf = leaf_id_of(label)
         if is_checked:
             completed += 1
-            leaf = leaf_id_of(label)
             if leaf:
                 done_ids.add(leaf)
+        elif leaf in dropped:
+            excluded.append(leaf)
         else:
             remaining += 1
             next_task_label = next_task_label or label
-    ready = plan_ready_leaves(plan_path, done_ids) if remaining else []
+    ready = plan_ready_leaves(plan_path, done_ids | set(excluded)) if remaining else []
     return Checklist(completed=completed, remaining=remaining, total=completed + remaining,
                      next_task_label=(ready[0] if ready else next_task_label),
-                     ready_labels=tuple(ready))
+                     ready_labels=tuple(ready), excluded=tuple(excluded))
+
+
+PRE_LANE_HEADING = "갈래 전 main 선행"
+
+
+def _heading_is(heading: str, name: str) -> bool:
+    """`Step 트리 (부연)` 처럼 제목 뒤에 부연이 붙어도 그 절이다."""
+    return heading == name or heading.startswith(name + " ")
+
+
+def open_plan_steps(text: str, *, pre_lane_only: bool = False) -> list[str]:
+    """계획서 본문에서 **체크 안 된** 최상위 step 의 이름(`step-7` 류 id, 없으면 라벨) 목록 — 코드 펜스 안과
+    사용자가 뺀 step(`excluded_steps`)은 제외한다.
+
+    세는 절: Step 트리·TODOs 류(`COUNTED_HEADINGS`)와 `## 갈래 전 main 선행`. 그런 절이 하나도 없는 계획서는
+    문서 전체를 센다. `pre_lane_only` 면 선행 절만 본다(절이 없으면 빈 목록).
+    체크 판독은 `parse_top_level_checkbox`, 펜스는 게이트의 `CODE_FENCE` 를 쓴다 — 정규식 사본을 두지 않는다.
+    `validate_plan_gate` 를 못 불러오면 ImportError.
+    """
+    from validate_plan_gate import CODE_FENCE  # noqa: PLC0415 — 호출자(harvest·fanout)는 같은 디렉터리라 sys.path 에 있다
+
+    lines = CODE_FENCE.sub(lambda m: "\n" * m.group(0).count("\n"), text.replace("\r\n", "\n")).split("\n")
+    counted = (PRE_LANE_HEADING,) if pre_lane_only else (*COUNTED_HEADINGS, PRE_LANE_HEADING)
+    has_counted = any(
+        (h := parse_level_two_heading(line)) is not None and any(_heading_is(h, c) for c in counted)
+        for line in lines)
+    inside = not has_counted and not pre_lane_only
+    dropped = excluded_steps("\n".join(lines))
+    open_steps: list[str] = []
+    for line in lines:
+        heading = parse_level_two_heading(line)
+        if heading is not None:
+            inside = (not has_counted and not pre_lane_only) or any(_heading_is(heading, c) for c in counted)
+            continue
+        checkbox = parse_top_level_checkbox(line) if inside else None
+        if checkbox is not None and not checkbox[0] and leaf_id_of(checkbox[1]) not in dropped:
+            open_steps.append(leaf_id_of(checkbox[1]) or checkbox[1][:40])
+    return open_steps
 
 
 def sync_steps_from_plan(work: dict[str, Any], plan_path: Path) -> int:
@@ -325,6 +394,11 @@ def get_runtime_checklist(work: dict[str, Any], plan_path: Path) -> Checklist:
         return get_plan_checklist(plan_path)
     # 명단은 work.json 에서, 진행은 plan 에서 — 읽기 시점에 항상 맞춘다(in-memory).
     sync_steps_from_plan(work, plan_path)
+    try:
+        dropped = excluded_steps(plan_path.read_text(encoding="utf-8", errors="replace"))
+    except OSError:
+        dropped = {}
+    excluded: list[str] = []
     completed = 0
     remaining = 0
     next_task_label: str | None = None
@@ -333,19 +407,21 @@ def get_runtime_checklist(work: dict[str, Any], plan_path: Path) -> Checklist:
         if not isinstance(raw, dict):
             continue
         label = str(raw.get("label") or raw.get("id") or "unnamed step")
+        leaf = leaf_id_of(str(raw.get("id") or "")) or leaf_id_of(label)
         if raw.get("status") == "completed":
             completed += 1
-            leaf = leaf_id_of(str(raw.get("id") or "")) or leaf_id_of(label)
             if leaf:
                 done_ids.add(leaf)
+        elif leaf in dropped:
+            excluded.append(leaf)
         else:
             remaining += 1
             next_task_label = next_task_label or label
     # 명단은 work.json, 진행은 plan, **다음 할 일은 그래프**에서 (2026-07-23 OI2).
-    ready = plan_ready_leaves(plan_path, done_ids) if remaining else []
+    ready = plan_ready_leaves(plan_path, done_ids | set(excluded)) if remaining else []
     return Checklist(completed=completed, remaining=remaining, total=completed + remaining,
                      next_task_label=(ready[0] if ready else next_task_label),
-                     ready_labels=tuple(ready))
+                     ready_labels=tuple(ready), excluded=tuple(excluded))
 
 
 def file_sha256(path: Path) -> str | None:
@@ -376,17 +452,30 @@ CHECKBOX_STATE_RE = re.compile(r"^(\s*[-*]\s*)\[[ xX]\]", re.M)
 # 지시문 자기모순이므로 MM7(체크박스 상태 제외)과 같은 방식으로 해소한다:
 # **append-only 로 선언된 절의 내용은 봉인 대상이 아니다.** 제목 줄은 남기므로
 # 그 절을 지우거나 이름을 바꾸는 것은 여전히 검출된다.
-APPEND_ONLY_SECTIONS = ("finding 큐", "진행 로그")
-APPEND_ONLY_RE = re.compile(
-    r"^(##\s+(?:" + "|".join(re.escape(s) for s in APPEND_ONLY_SECTIONS) + r")[^\n]*\n)"
-    r".*?(?=^##\s|\Z)",
-    re.M | re.S,
-)
+#
+# M33 step-7 (2026-11-22, 결정 갈래-4 「main 은 남은 갈래가 있어도 새 갈래를 언제든 연다」): `## 갈래 목록` 도
+# append-only 절이다 — `fanout.py add` 가 승인 뒤에 갈래 행을 덧붙여도 봉인이 깨지지 않는다. 갈래 권한의
+# 정본은 행이 아니라 영수증 `approval.fanout` 이고(`approve_harness_plan.py --add-fanout` 만 늘린다), 소유 겹침은
+# add 가 running 갈래와 대조한다. 이 규칙 전에 봉인된 영수증은 `LEGACY_APPEND_ONLY_RE` 해시로 계속 받는다.
+LEGACY_APPEND_ONLY_SECTIONS = ("finding 큐", "진행 로그")
+APPEND_ONLY_SECTIONS = LEGACY_APPEND_ONLY_SECTIONS + ("갈래 목록",)
 
 
-def normalize_plan_text(text: str) -> str:
+def _append_only_re(sections: tuple[str, ...]) -> re.Pattern[str]:
+    return re.compile(
+        r"^(##\s+(?:" + "|".join(re.escape(s) for s in sections) + r")[^\n]*\n)"
+        r".*?(?=^##\s|\Z)",
+        re.M | re.S,
+    )
+
+
+APPEND_ONLY_RE = _append_only_re(APPEND_ONLY_SECTIONS)
+LEGACY_APPEND_ONLY_RE = _append_only_re(LEGACY_APPEND_ONLY_SECTIONS)
+
+
+def normalize_plan_text(text: str, *, append_only_re: re.Pattern[str] = APPEND_ONLY_RE) -> str:
     text = CHECKBOX_STATE_RE.sub(r"\1[ ]", text)
-    text = APPEND_ONLY_RE.sub(r"\1", text)
+    text = append_only_re.sub(r"\1", text)
     # 줄바꿈 통일 → 행말 공백 제거 → 파일 끝 빈 줄 통일. 표현만 흡수한다.
     text = text.replace("\r\n", "\n").replace("\r", "\n")
     return "\n".join(line.rstrip() for line in text.split("\n")).rstrip("\n") + "\n"
@@ -398,6 +487,16 @@ def plan_fingerprint(path: Path) -> str | None:
     except OSError:
         return None
     return hashlib.sha256(normalize_plan_text(text).encode("utf-8")).hexdigest()
+
+
+def legacy_plan_fingerprint(path: Path) -> str | None:
+    """M33 step-7 이전 정규화(`## 갈래 목록` 까지 봉인) 해시 — 그 전에 승인된 영수증을 재승인 없이 받는다."""
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    normalized = normalize_plan_text(text, append_only_re=LEGACY_APPEND_ONLY_RE)
+    return hashlib.sha256(normalized.encode("utf-8")).hexdigest()
 
 
 def approval_errors(work: dict[str, Any], plan_path: Path | None) -> list[str]:
@@ -414,7 +513,7 @@ def approval_errors(work: dict[str, Any], plan_path: Path | None) -> list[str]:
     if isinstance(expected, str) and plan_path is not None:
         # 정규화 해시가 정본. raw 파일 해시도 받아주는 건 MM7 이전에 바인딩된
         # 승인(legacy)을 재승인 없이 계속 쓰기 위해서다.
-        accepted = {plan_fingerprint(plan_path), file_sha256(plan_path)} - {None}
+        accepted = {plan_fingerprint(plan_path), legacy_plan_fingerprint(plan_path), file_sha256(plan_path)} - {None}
         # 2026-08-06 감사 #2: 후보가 비면(계획서가 사라졌거나 읽을 수 없음) 비교를 통째로
         # 건너뛰어 **계획서 없는 영수증이 승인 통과**했다(재현됨: 계획 삭제 후
         # require_approval → True). 읽을 수 없는 것은 "일치"가 아니다 — fail-closed.
@@ -549,7 +648,7 @@ def _chain_scope_info(state: Any, work: dict[str, Any]) -> tuple[list[str], bool
     if any(m != done_id for m in own):
         return own, True
     # M29 step-3: 폴백은 연쇄로 들어온 work(approved_by=chain:…)에만. 단독 승인 work 가 옛 chain
-    # 꼬리를 빌리면 안 된다(askewly-data m3-intake-gate 가 m1 chain 의 M4 를 needs-plan 으로 냈다).
+    # 꼬리를 빌리면 안 된다(example-project m3-intake-gate 가 m1 chain 의 M4 를 needs-plan 으로 냈다).
     if not _chain_approved(work):
         return [], False
     members: list[str] = []
@@ -727,6 +826,21 @@ def _milestone_block_field(text: str, start: int, field: str) -> str:
     return match.group(1).strip() if match else ""
 
 
+def _milestone_stop_points(text: str, start: int) -> list[str]:
+    """마커 뒤 블록의 `- 멈출 지점: a, b` 를 목록으로 (M37 step-1, D4).
+
+    줄이 없거나 값이 비었거나 `없음` 이면 `[]`. 값은 같은 줄 안에서만 읽는다(`[ \\t]` — 줄바꿈을
+    건너 다음 줄을 값으로 삼지 않는다). 쉼표(`,`·`，`)로 나눈 빈 조각·`없음` 은 버린다.
+    """
+    nxt = MILESTONE_MARKER_RE.search(text, start)
+    block = text[start: nxt.start() if nxt else len(text)]
+    match = re.search(r"^- 멈출 지점:[ \t]*([^\r\n]*)$", block, re.M)
+    if not match:
+        return []
+    parts = (part.strip() for part in re.split(r"[,，]", match.group(1)))
+    return [part for part in parts if part and part != "없음"]
+
+
 def _plans_for(plans_dir: Path, milestone_id: str) -> list[Path]:
     """`*-<id>-*.md` 를 대소문자 무관하게 — 대소문자 구분 파일시스템에서 `M2` 이름도 잡는다."""
     if not plans_dir.is_dir():
@@ -737,7 +851,7 @@ def _plans_for(plans_dir: Path, milestone_id: str) -> list[Path]:
 
 def chain_next(
     root: Path, work: dict[str, Any], state: Any = None
-) -> tuple[dict[str, str] | None, list[str]]:
+) -> tuple[dict[str, Any] | None, list[str]]:
     """목표 연쇄의 다음 한 걸음 (M23, 2026-10-26).
 
     ROADMAP 순서로 pending/active 마커를 훑어 처음 걸리는 것을 돌려준다:
@@ -759,13 +873,14 @@ def chain_next(
     done_id = str(work.get("milestone_id") or "").strip().lower()
     for milestone_id, end in _ordered_candidates(text, members, done_id, excluded):
         if found and found["milestone_id"] == milestone_id:
-            return {**found, "status": "ready"}, unapproved
+            return {**found, "status": "ready", "stop_points": _milestone_stop_points(text, end)}, unapproved
         has_plan = bool(_plans_for(plans_dir, milestone_id))
         if not has_plan and milestone_id.lower() in members:
             return {
                 "status": "needs-plan",
                 "milestone_id": milestone_id,
                 "dod": _milestone_block_field(text, end, "DoD"),
+                "stop_points": _milestone_stop_points(text, end),
             }, unapproved
     return None, unapproved
 
@@ -1024,6 +1139,8 @@ def approval_verdict(root: Path, work: dict[str, Any]) -> str:
         return "계획서 없음"
     if expected == normalized:
         return f"정규화 일치({normalized[:8]})"
+    if expected == legacy_plan_fingerprint(plan_path):
+        return f"정규화 일치({expected[:8]}, 갈래 목록 봉인 규칙 전)"
     if expected == file_sha256(plan_path):
         return "legacy raw 일치"
     return "불일치"
@@ -1080,7 +1197,7 @@ def diagnose(root: Path, token: str | None, runtime: str = "claude") -> dict[str
             "message": (
                 f"continuation 침묵: 현 세션({token or '<토큰 없음>'})이 active work {work.get('work_id')} 의 소유자가 아님"
                 f" (소유: {owner}). 정당하게 이어받으려면 RL1 재개 절차로 소유를 승계하십시오 — "
-                f"`python ~/.<claude|codex>/skills/harness-run/scripts/harness_work_state.py resume --root . --work-id {work.get('work_id')} --session <runtime>:<세션UUID>`"
+                f"`python $HARNESS_SCRIPTS/harness_work_state.py resume --root . --work-id {work.get('work_id')} --session <runtime>:<세션UUID>`"
             ),
             "owner": work.get("owner_session_uuid"),
             "work_id": work.get("work_id"),
@@ -1096,12 +1213,18 @@ def diagnose(root: Path, token: str | None, runtime: str = "claude") -> dict[str
     return {"reason": "ok", "message": f"정상: continuation 발화 예상 — active work {work.get('work_id')}, 남은 step {checklist.remaining}/{checklist.total}.", "worktree": worktree, "approvals": approvals}
 
 
-def resume_work(root: Path, work_id: str, token: str) -> tuple[bool, str]:
+def resume_work(root, work_id, token):
+    import harness_stop as stop
+    with stop.lock(root):
+        return _resume_work(root, work_id, token)
+
+
+def _resume_work(root: Path, work_id: str, token: str) -> tuple[bool, str]:
     """비소유 세션의 소유 승계 — RL1 3단계의 기계화 (HQ1 step-2, 2026-07-21).
 
     승계 *만* 한다: owner_session_uuid 를 현 세션으로 갱신하고 session_ids 에 추가.
     문서화된 정지(stop_reason 잔존)는 거부한다 — 정지 해소는 재개 프로토콜의 판정
-    단계(해소 근거 확인 + ledger 기록)를 먼저 밟아야 하며, 이 커맨드로 우회 불가.
+    단계(해소 근거 확인 뒤 stop_reason 비우기)를 먼저 밟아야 하며, 이 커맨드로 우회 불가.
     """
     root = root.resolve()
     state_path = root / STATE_REL
@@ -1119,9 +1242,11 @@ def resume_work(root: Path, work_id: str, token: str) -> tuple[bool, str]:
     if isinstance(reason, str) and reason.strip():
         return False, (
             f"거부: work {work_id} 에 문서화된 정지 stop_reason={reason} 가 남아 있음 — "
-            "재개 프로토콜의 판정 단계(blocker 해소 근거 확인 + ledger interruption resumed 기록) 후 "
-            "stop_reason 해소를 포함한 수동 재개 절차를 따르십시오. 소유 승계로 우회할 수 없습니다."
+            "막힌 것이 풀린 근거를 확인한 뒤 .harness/work.json 에서 이 work 의 stop_reason 을 null 로 바꾸고 "
+            "다시 부르십시오(user_stopped 는 사용자가 재개하라고 한 뒤에만). 소유 승계로 우회할 수 없습니다."
         )
+    import harness_stop as stop
+    stop.bind(root, work, token, takeover=True)
     work["owner_session_uuid"] = token
     session_ids = work.get("session_ids") if isinstance(work.get("session_ids"), list) else []
     if token not in session_ids:
@@ -1129,8 +1254,12 @@ def resume_work(root: Path, work_id: str, token: str) -> tuple[bool, str]:
     work["session_ids"] = session_ids
     # D3 (M9): 승계 성공 순간이 "이 체크아웃에서 지금 실행되는 work" 가 확정되는 시점이다.
     state["active_work_id"] = work_id
-    state_path.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
-    return True, f"승계 완료: work {work_id} 소유 = {token}. continuation 이 이 세션에 발화합니다."
+    stop.save(state_path, state)
+    message = f"승계 완료: work {work_id} 소유 = {token}. continuation 이 이 세션에 발화합니다."
+    if work.get("continuation"):
+        left = stop.leftover(stop.read(stop.folder(root) / work["continuation"]), token)
+        message += f"\n앞 세션이 남긴 {left}" if left else ""
+    return True, message
 
 
 def worst_status(statuses: list[str]) -> str:
@@ -1148,7 +1277,9 @@ def print_text(report: dict[str, Any]) -> None:
     if isinstance(active, dict):
         print(f"active: {active.get('work_id')} -> {active.get('plan_path')} ({active.get('status')})")
     checklist = report.get("checklist") or {}
-    print(f"checklist: {checklist.get('remaining', 0)}/{checklist.get('total', 0)} remaining")
+    excluded = checklist.get("excluded") or ()
+    print(f"checklist: {checklist.get('remaining', 0)}/{checklist.get('total', 0)} remaining"
+          + (f" · 제외 {len(excluded)} ({', '.join(excluded)})" if excluded else ""))
     if checklist.get("next_task_label"):
         print(f"next: {checklist['next_task_label']}")
 
@@ -1213,7 +1344,7 @@ def require_approval(
         return False, (
             "거부: 승인된 active work 가 없다 — §E 로 들어갈 수 없다.\n"
             "  계획을 승인 바인딩하라: approve_harness_plan.py <plan> --root . --work-id <id> "
-            "--horizon-id <id> --milestone-id <id> --changeset-path <path> --session-id <token>\n"
+            "--milestone-id <id>\n"
             "  (milestone 사이의 정상 유휴라면 §E 진입 자체가 이르다)"
         )
     plan_path = resolve_repo_path(root, work.get("plan_path"))
@@ -1225,6 +1356,14 @@ def require_approval(
 
 def main() -> int:
     args = parse_args()
+    if args.command == "sync-steps":
+        import harness_stop
+        with harness_stop.lock(args.root):
+            return _dispatch(args)
+    return _dispatch(args)
+
+
+def _dispatch(args):
     if args.command == "sync-steps":
         state_path = args.root.resolve() / STATE_REL
         state = read_json(state_path)
@@ -1293,9 +1432,13 @@ def main() -> int:
         elif chained and chained["status"] == "needs-plan":
             print(f"다음 milestone: {chained['milestone_id']} — 계획서 없음 (목표 chain 멤버)")
             print(f"  DoD: {chained['dod']}")
+            if chained.get("stop_points"):
+                print("  멈출 지점: " + ", ".join(chained["stop_points"]))
             print("  끝난 세션이 계획서를 쓰고 plan-verifier → approve_harness_plan.py --chained-from 으로 이어간다.")
         elif chained:
             print(f"다음 milestone: {chained['milestone_id']} — {chained['plan_path']}")
+            if chained.get("stop_points"):
+                print("  멈출 지점: " + ", ".join(chained["stop_points"]))
             print("  승인 이력 확인됨 — marker 를 active 로 켜고 approve_harness_plan.py 로 등록한 뒤 실행한다.")
         else:
             print("연쇄에 남은 milestone 없음 — 여기서 멈춰도 된다(/harness-done close).")

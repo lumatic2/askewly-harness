@@ -60,7 +60,7 @@ def is_worktree(root: str) -> bool:
 def changed_paths(root: str) -> list[str]:
     """staged + unstaged 를 모두 본다 (M29 권고 7 — 어느 쪽이든 병합 대상이 된다)."""
     paths: list[str] = []
-    for line in git("status", "--porcelain", root=root).splitlines():
+    for line in git("--no-optional-locks", "status", "--porcelain", root=root).splitlines():
         if not line.strip():
             continue
         path = line[3:].strip().strip('"')

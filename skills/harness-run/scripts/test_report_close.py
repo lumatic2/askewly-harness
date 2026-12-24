@@ -7,6 +7,8 @@ import json
 import sys
 from pathlib import Path
 
+import pytest
+
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import report_close  # noqa: E402
@@ -18,6 +20,9 @@ def make_report(path: Path, *, empty_evidence: bool = False, no_smoke: bool = Fa
                 harvest: str | None = "없음", audit: str | None = "none — 조건 미해당") -> None:
     evidence = "" if empty_evidence else (
         "- changesets/20260721-hq3-report-template · changesets/20260721-hq3-ledger-derivation\n"
+        "- 한 것: 보고서를 완료 의식의 정본으로 만들었다\n"
+        "- 못 한 것: 없음\n"
+        "- 확인 방법: python -m pytest scripts -q → PASS\n"
         "- pytest scripts -q PASS\n"
         + ("" if no_smoke else "- 실표면: 배포된 report_close 를 실보고서로 구동 — 3-event 파생 관측\n")
         + "- 재현: python report_close.py <report> --task-id T1 --root .\n"
@@ -85,6 +90,18 @@ def test_valid_report_derives_three_events_and_completes_work(tmp_path: Path) ->
     assert state["active_work_id"] == "T1"  # 포인터는 비우지 않는다 (Stop 훅 완료 알림)
 
 
+@pytest.mark.parametrize("task_id", ["", "  "])
+def test_empty_task_id_refused_and_work_untouched(tmp_path: Path, task_id: str) -> None:
+    report = tmp_path / "archive" / "reports" / "r.md"
+    make_report(report)
+    work = make_work(tmp_path)
+    before = work.read_text(encoding="utf-8")
+    rc = report_close.main([str(report), "--task-id", task_id, "--root", str(tmp_path), "--summary", "요약"])
+    assert rc != 0
+    assert work.read_text(encoding="utf-8") == before
+    assert not (tmp_path / ".harness" / "execution-ledger.jsonl").exists()
+
+
 # 2026-08-06 감사 T2: 위 `worker != verifier` 는 기본값이 `report-author:T1` /
 # `report-verifier:T1` 이라 **인자를 주지 않는 한 실패할 수 없는** 동어반복이었다.
 # 독립성 계약을 실제로 시험하려면 같은 이름을 밀어 넣고 거절되는지 봐야 한다
@@ -110,13 +127,14 @@ def test_empty_section_refused(tmp_path: Path) -> None:
     assert not (tmp_path / ".harness" / "execution-ledger.jsonl").exists()  # 이벤트 미기록
 
 
-def test_missing_surface_smoke_refused(tmp_path: Path) -> None:
+def test_missing_surface_smoke_not_required(tmp_path: Path) -> None:
+    # M33 step-3: `실표면:` 은 필수가 아니다(구 test_missing_surface_smoke_refused 반전). 있으면 그대로 받는다.
     report = tmp_path / "r.md"
     make_report(report, no_smoke=True)
     make_work(tmp_path)
     rc = report_close.main([str(report), "--task-id", "T1", "--root", str(tmp_path)])
-    assert rc == 1
-    assert not (tmp_path / ".harness" / "execution-ledger.jsonl").exists()
+    assert rc == 0
+    assert [e["event"] for e in read_events(tmp_path)] == ["done_claim", "adversarial_verify", "task_completed"]
 
 
 def test_placeholder_template_refused(tmp_path: Path) -> None:
@@ -195,6 +213,26 @@ def test_declared_unevaluable_passes():
     assert report_close.unevaluable_error(
         "- 평가 못 함: work.json 이 gitignored 라 소급 재현 불가\n- 소급 거짓 차단은 측정 불가",
         "ok (exit 0)") == ""
+
+
+def test_done_line_phrase_not_unevaluable(tmp_path: Path) -> None:
+    """`한 것:`·`확인 방법:` 줄과 자동 증거 블록 안의 문구는 신호 검사에서 뺀다 (M33)."""
+    report = tmp_path / "r.md"
+    report.write_text(
+        "한 것: Windows 에서 실행 못 하던 경로를 고쳤다\n"
+        "못 한 것: 없음\n"
+        "확인 방법: `pytest -q` 로 재현 불가했던 케이스를 돌린다\n"
+        "<!-- 자동 증거 시작 -->\n- 트리: 확인 불가 문구\n<!-- 자동 증거 끝 -->\n",
+        encoding="utf-8",
+    )
+    make_work(tmp_path)
+    assert report_close.main([str(report), "--task-id", "T1", "--root", str(tmp_path)]) == 0
+    other = tmp_path / "r2.md"
+    other.write_text(
+        "한 것: 고쳤다\n못 한 것: 없음\n확인 방법: `pytest -q`\n- 소급 거짓 차단은 확인 못 했다\n",
+        encoding="utf-8",
+    )
+    assert report_close.main([str(other), "--task-id", "T1", "--root", str(tmp_path)]) == 1
 
 
 def test_side_effect_claim_in_surface_smoke_is_refused():
@@ -366,11 +404,12 @@ def test_harvest_exemption_requires_the_colon() -> None:
 # ── ADR 0015 §6: `감사:` 는 `실표면:`·`재현:` 과 같은 강도의 거부 대상 (2026-09-22) ──────
 # 마감 감사 자리를 세운 것만으로는 생략이 보이지 않는다 — 안 돌린 마감도 사유를 적어야 닫힌다.
 
-def test_missing_audit_line_refused(tmp_path: Path) -> None:
+def test_missing_audit_line_not_required(tmp_path: Path) -> None:
+    # M33 step-3: `감사:` 줄은 필수가 아니다(구 test_missing_audit_line_refused 반전).
     report = tmp_path / "archive" / "reports" / "r.md"
     make_report(report, audit=None)
     make_work(tmp_path)
-    assert report_close.main([str(report), "--task-id", "T1", "--root", str(tmp_path)]) != 0
+    assert report_close.main([str(report), "--task-id", "T1", "--root", str(tmp_path)]) == 0
 
 
 def test_audit_none_with_reason_passes(tmp_path: Path) -> None:
@@ -380,12 +419,12 @@ def test_audit_none_with_reason_passes(tmp_path: Path) -> None:
     assert report_close.main([str(report), "--task-id", "T1", "--root", str(tmp_path)]) == 0
 
 
-def test_audit_placeholder_refused(tmp_path: Path) -> None:
-    """템플릿 표식이 그대로면 판정을 안 한 것이다 — 채운 것으로 통과시키지 않는다."""
+def test_audit_placeholder_not_required(tmp_path: Path) -> None:
+    """M33 step-3: `감사:` 는 요구하지 않으므로 템플릿 표식이 남아 있어도 닫기를 막지 않는다(구 test_audit_placeholder_refused 반전)."""
     report = tmp_path / "archive" / "reports" / "r.md"
     make_report(report, audit="{마감 감사자 지적 n건과 처분}")
     make_work(tmp_path)
-    assert report_close.main([str(report), "--task-id", "T1", "--root", str(tmp_path)]) != 0
+    assert report_close.main([str(report), "--task-id", "T1", "--root", str(tmp_path)]) == 0
 
 
 # ── M24 step-1 (2026-11-03): 중단(dropped) 종결 ─────────────────────────────
@@ -507,7 +546,7 @@ def test_audit_and_review_lines_naming_unevaluable_condition_pass():
     assert report_close.unevaluable_error(body + "- 실측: 평가 못 함\n", "none — 내부") != ""
 
 
-# --- M28 step-3: 스위트 기록 덮음 판정 -----------------------------------------------------------
+# --- M33 step-1: 닫기는 스위트 기록을 요구하지 않는다 ----------------------------------------------
 
 def _git(root: Path, *args: str) -> str:
     import subprocess
@@ -525,38 +564,159 @@ def _commit_file(root: Path, rel: str, body: str = "x") -> None:
     _git(root, "commit", "-qm", rel)
 
 
-def _repo_with_pass_record(tmp_path: Path) -> Path:
+THREE_SECTION_NOTE = """# 완료 — T1
+
+## 1. 결과
+됐다.
+
+## 2. 이슈와 해결
+없음.
+
+## 3. 증거
+{evidence}"""
+
+FILLED_EVIDENCE = (
+    "- 한 것: 내부 스크립트를 고쳤다\n"
+    "- 못 한 것: 없음\n"
+    "- 확인 방법: python a.py\n"
+    "- 검증: python -m pytest → 3 passed\n"
+    "- 실표면: none — 내부 스크립트\n"
+    "- 재현: python a.py\n"
+    "- 감사: none — 조건 미해당\n"
+)
+
+
+def test_closes_without_suite_record(tmp_path: Path, capsys) -> None:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "harness-done" / "bin"))
+    try:
+        import report_evidence
+    finally:
+        sys.path.pop(0)
     root = tmp_path / "repo"
-    root.mkdir()
+    root.mkdir(parents=True)
     _git(root, "init", "-q")
+    _commit_file(root, ".gitignore", ".harness/\n")
     _commit_file(root, "a.py")
-    head = _git(root, "rev-parse", "HEAD").strip()
-    (root / ".harness").mkdir()
-    (root / ".harness" / "suite-gate.json").write_text(json.dumps(
-        {"status": "pass", "head": head, "command": "pytest -q", "dirty": 0, "dirty_tracked": 0}), encoding="utf-8")
-    return root
+    make_work(root)
+    assert not (root / ".harness" / "suite-gate.json").exists()
+
+    # 실패 탐침: §3 이 비면 스위트와 무관하게 여전히 거부된다
+    empty = root / "archive" / "reports" / "empty.md"
+    empty.parent.mkdir(parents=True)
+    empty.write_text(THREE_SECTION_NOTE.format(evidence=""), encoding="utf-8")
+    assert report_close.main([str(empty), "--task-id", "T1", "--root", str(root)]) == 1
+    assert "`한 것:` 줄이 필요하다" in capsys.readouterr().err
+    assert not (root / ".harness" / "execution-ledger.jsonl").exists()
+    empty.unlink()
+
+    note = root / "archive" / "reports" / "n.md"
+    note.write_text(THREE_SECTION_NOTE.format(evidence=FILLED_EVIDENCE), encoding="utf-8")
+    assert report_evidence.main(["--root", str(root), "--base", "HEAD", "--write", str(note)]) == 0
+    capsys.readouterr()
+    rc = report_close.main([str(note), "--task-id", "T1", "--root", str(root), "--summary", "닫았다"])
+    out = capsys.readouterr()
+    assert rc == 0, out.err
+    assert "스위트" not in out.out and "스위트" not in out.err
+    assert [e["event"] for e in read_events(root)] == ["done_claim", "adversarial_verify", "task_completed"]
+    assert not any("스위트" in str(e) for e in read_events(root))
+    assert not (root / ".harness" / "suite-gate.json").exists()
 
 
-def test_suite_record_accepted_after_record_only_commit(tmp_path: Path) -> None:
-    root = _repo_with_pass_record(tmp_path)
-    _commit_file(root, "archive/reports/n.md")
-    _commit_file(root, "plans/p.md")
-    error, summary = report_close.suite_gate_check(root, "")
-    assert error is None
-    assert summary == "스위트 통과: pytest -q (dirty 0) — 기록 커밋 뒤 기록 파일 2개만 변경"
+# 마찰 122 (2026-11-22 사용자 결정): 작업 기록을 일부러 git 밖에 두는 레포는 `.harness/local-records`
+# 표식으로 완료 노트 추적 검사를 비킨다. 표식이 없으면 같은 레포에서 여전히 거부한다.
+def test_local_records_marker_skips_durability_refusal(tmp_path, capsys):
+    import subprocess as sp
+    from report_close import durability_error
+    sp.run(["git", "init", "-q", str(tmp_path)], check=True)
+    (tmp_path / ".gitignore").write_text("/archive/\n/.harness/\n", encoding="utf-8")
+    note = tmp_path / "archive" / "reports" / "M1.md"
+    note.parent.mkdir(parents=True)
+    note.write_text("x", encoding="utf-8")
+    assert "추적 불가" in (durability_error(tmp_path, note) or "")
+    (tmp_path / ".harness").mkdir()
+    (tmp_path / ".harness" / "local-records").write_text("", encoding="utf-8")
+    assert durability_error(tmp_path, note) is None
+    assert "기록 로컬 전용" in capsys.readouterr().err
 
 
-def test_suite_record_rejected_after_source_commit(tmp_path: Path) -> None:
-    root = _repo_with_pass_record(tmp_path)
-    _commit_file(root, "plans/p.md")
-    _commit_file(root, "src/b.py")
-    error, summary = report_close.suite_gate_check(root, "")
-    assert summary is None
-    assert "스위트 기록이 다른 커밋의 것이다(" in error
-    assert "기록 커밋 뒤 기록 파일 밖이 바뀌었다: src/b.py" in error
-    assert "다시 돌린다: python " in error
+# --- M33 step-3: 완료 노트는 「한 것 · 못 한 것 · 확인 방법」 세 줄 + 자동 사실 블록 ----------------------
+
+def _three_line_note(tmp_path: Path, *, done: str = "계산기를 만들었다", not_done: str = "없음",
+                     how: str = "python -m pytest → 3 passed") -> tuple[Path, Path]:
+    """git 레포에 세 줄 + 자동 블록뿐인 노트를 만든다(섹션 제목·실표면·재현·감사 줄 없음)."""
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "harness-done" / "bin"))
+    try:
+        import report_evidence
+    finally:
+        sys.path.pop(0)
+    root = tmp_path / "repo"
+    root.mkdir(parents=True)
+    _git(root, "init", "-q")
+    _commit_file(root, ".gitignore", ".harness/\n")
+    make_work(root)
+    note = root / "archive" / "reports" / "n.md"
+    note.parent.mkdir(parents=True)
+    lines = ["# 완료 — T1", ""]
+    if done is not None:
+        lines.append(f"한 것: {done}")
+    if not_done is not None:
+        lines.append(f"못 한 것: {not_done}")
+    if how is not None:
+        lines.append(f"확인 방법: {how}")
+    lines += ["", report_evidence.START, report_evidence.END, ""]
+    note.write_text("\n".join(lines), encoding="utf-8")
+    assert report_evidence.main(["--root", str(root), "--base", "HEAD", "--write", str(note)]) == 0
+    return root, note
 
 
-def test_suite_record_same_commit_summary_unchanged(tmp_path: Path) -> None:
-    root = _repo_with_pass_record(tmp_path)
-    assert report_close.suite_gate_check(root, "") == (None, "스위트 통과: pytest -q (dirty 0)")
+def test_three_line_note_closes(tmp_path: Path, capsys) -> None:
+    root, note = _three_line_note(tmp_path)
+    text = note.read_text(encoding="utf-8")
+    assert "실표면" not in text and "재현" not in text and "감사" not in text and "## " not in text
+    capsys.readouterr()
+    rc = report_close.main([str(note), "--task-id", "T1", "--root", str(root)])
+    assert rc == 0, capsys.readouterr().err
+    assert [e["event"] for e in read_events(root)] == ["done_claim", "adversarial_verify", "task_completed"]
+    state = json.loads((root / ".harness" / "work.json").read_text(encoding="utf-8"))
+    assert state["works"]["T1"]["status"] == "completed"
+    assert state["works"]["T1"]["completion_summary"] == "계산기를 만들었다"
+
+
+def test_missing_done_line_rejected(tmp_path: Path, capsys) -> None:
+    root, note = _three_line_note(tmp_path, done=None)
+    capsys.readouterr()
+    assert report_close.main([str(note), "--task-id", "T1", "--root", str(root)]) == 1
+    assert "`한 것:` 줄이 필요하다" in capsys.readouterr().err
+    assert not (root / ".harness" / "execution-ledger.jsonl").exists()
+
+
+def test_each_of_three_lines_is_required(tmp_path: Path, capsys) -> None:
+    """실패 탐침: 세 줄 중 하나라도 없거나 템플릿 표식 그대로면 거부된다."""
+    cases = [
+        ("done", {"done": None}, "`한 것:`"), ("done", {"done": "{무엇을 했나}"}, "`한 것:`"),
+        ("not_done", {"not_done": None}, "`못 한 것:`"), ("not_done", {"not_done": "{…}"}, "`못 한 것:`"),
+        ("how", {"how": None}, "`확인 방법:`"), ("how", {"how": "{…}"}, "`확인 방법:`"),
+    ]
+    for i, (_, kwargs, expected) in enumerate(cases):
+        root, note = _three_line_note(tmp_path / f"c{i}", **kwargs)
+        capsys.readouterr()
+        assert report_close.main([str(note), "--task-id", "T1", "--root", str(root)]) == 1, kwargs
+        assert expected in capsys.readouterr().err, kwargs
+        assert not (root / ".harness" / "execution-ledger.jsonl").exists(), kwargs
+
+
+def test_not_done_line_may_name_unevaluable_without_declaration(tmp_path: Path, capsys) -> None:
+    """`못 한 것:` 은 그 자체가 표면화 줄이다 — 「확인 못 함」을 적어도 평가 못 함 게이트가 거부하지 않는다."""
+    root, note = _three_line_note(tmp_path, not_done="배포본 확인 못 함 — 서버가 없다")
+    capsys.readouterr()
+    assert report_close.main([str(note), "--task-id", "T1", "--root", str(root)]) == 0
+    assert "배포본 확인 못 함" in read_events(root)[0]["risks"][0]
+
+
+def test_template_has_three_lines_and_no_legacy_required_lines() -> None:
+    template = (Path(__file__).resolve().parents[2] / "harness-done" / "templates" / "REPORT_TEMPLATE.md"
+                ).read_text(encoding="utf-8")
+    for prefix in ("한 것", "못 한 것", "확인 방법"):
+        assert any(ln.startswith(prefix + ":") for ln in template.splitlines()), prefix
+    for legacy in ("- 실표면:", "- 재현:", "- 감사:"):
+        assert legacy not in template

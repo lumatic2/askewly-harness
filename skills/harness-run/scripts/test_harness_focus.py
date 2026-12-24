@@ -107,6 +107,8 @@ def test_clear_removes_file_and_is_idempotent(home: Path, tmp_path: Path) -> Non
 
 
 def test_session_key_from_env_and_sanitized(home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    for name in ("CODEX_SESSION_ID", "CODEX_THREAD_ID"):  # 두 런타임 모두 없는 경우도 검사한다.
+        monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "abc-123")
     assert hf.session_key() == "abc-123"
     assert hf.session_key("claude:abc") == "abc"
@@ -137,8 +139,19 @@ def test_codex_env_is_session_key_fallback(home: Path, tmp_path: Path, monkeypat
     assert hf.resolve_root(hf.session_key(), tmp_path).resolve() == target.resolve()
 
 
+def test_codex_thread_env_is_the_last_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    """CODEX_THREAD_ID 만 주는 Codex 셸에서도 세션 키를 얻고, 둘 다 있으면 CODEX_SESSION_ID 를 쓴다."""
+    for name in ("CLAUDE_CODE_SESSION_ID", "CODEX_SESSION_ID"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("CODEX_THREAD_ID", "thr-1")
+    assert hf.session_key() == "thr-1"
+    monkeypatch.setenv("CODEX_SESSION_ID", "cdx-1")
+    assert hf.session_key() == "cdx-1"
+
+
 def test_claude_env_wins_over_codex_env(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "cl-1")
+    monkeypatch.delenv("CODEX_THREAD_ID", raising=False)
     monkeypatch.setenv("CODEX_SESSION_ID", "cdx-1")
     assert hf.session_key() == "cl-1"
     monkeypatch.delenv("CLAUDE_CODE_SESSION_ID")

@@ -221,7 +221,7 @@ def build_report(roadmap: Path, repo: Path, ps, sync_scripts: Path = SYNC_SCRIPT
         return [], 0
 
     header = "ROADMAP 위생: 발견 {}건 (active {})".format(found, len(active))
-    tail = "이 게이트는 파일을 수정하지 않는다 — 발견은 HANDOFF.md 주의점으로 넘긴다."
+    tail = "이 게이트는 파일을 수정하지 않는다 — 발견은 HANDOFF.md 할 일로 넘긴다."
     return [header, ""] + body + ["", tail], found
 
 

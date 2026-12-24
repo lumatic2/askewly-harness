@@ -52,16 +52,16 @@ def test_add_backlog_creates_file_text():
 
 def test_lint_flags_monitored_and_foreign_repo(tmp_path: Path):
     projects = tmp_path / "projects"
-    for name in ("the-orchestration-repo", "knowledge-graph"):
+    for name in ("the-orchestration-repo", "example-graph"):
         (projects / name).mkdir(parents=True)
     root = projects / "the-orchestration-repo"
     warns = hm.lint_todos([
         "`/oss-contribute followup` 으로 #13042 응답을 본다",
-        "⏳ M22 커밋 뒤 — knowledge-graph 의 manifest 에 넣는다",
-        "`knowledge-graph` 에서 노드를 고친다",
+        "⏳ M22 커밋 뒤 — example-graph 의 manifest 에 넣는다",
+        "`example-graph` 에서 노드를 고친다",
         "the-orchestration-repo 의 문서를 고친다",
         "평범한 일",
     ], root, projects)
     assert sum("지켜보는 장치" in w for w in warns) == 1
-    assert sum("다른 레포(knowledge-graph)" in w for w in warns) == 2
+    assert sum("다른 레포(example-graph)" in w for w in warns) == 2
     assert len(warns) == 3

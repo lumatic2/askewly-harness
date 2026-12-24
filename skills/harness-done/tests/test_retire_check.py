@@ -44,3 +44,22 @@ def test_include_history(tmp_path):
     r = run(tmp_path, "--include-history")
     assert r.returncode == 1
     assert "잔존 1건" in r.stdout
+
+
+def run_in(cwd, *extra):
+    return subprocess.run([sys.executable, str(SCRIPT), OLD, *extra],
+                          capture_output=True, encoding="utf-8", cwd=str(cwd))
+
+
+def test_retire_check_path_scope(tmp_path):
+    make_repo(tmp_path, "a", {"in/x.py": "clean\n", "out/y.py": f"call {OLD}\n"})
+    repo = tmp_path / "a"
+    r = run_in(repo, "--path", "in")
+    assert r.returncode == 0
+    assert "잔존 0 — 은퇴 완료" in r.stdout
+    r = run_in(repo, "--path", "out")
+    assert r.returncode == 1
+    assert "잔존 1건 · 1레포" in r.stdout
+    assert "out/y.py" in r.stdout
+    r = run_in(repo, "--path", "in", "--path", "out")
+    assert r.returncode == 1

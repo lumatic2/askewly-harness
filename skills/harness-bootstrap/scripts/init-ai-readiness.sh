@@ -72,7 +72,7 @@ VALID_PACKS="product ui-mobile analysis experiments notes workflow"
 for pack in "${ADD_PACKS[@]:-}"; do
   [[ -z "$pack" ]] && continue
   case "$pack" in
-    design) echo "[error] --add design 은 은퇴했다 (2026-09-21) — 웹 화면 디자인은 /askewly-design 스킬을 쓴다" >&2; exit 2 ;;
+    design) echo "[error] --add design 은 은퇴했다 (2026-09-21) — 웹 화면 디자인은 디자인 스킬을 쓴다" >&2; exit 2 ;;
     cascade) echo "[error] --add cascade 는 은퇴했다 (2026-09-21) — 계획·보고 템플릿은 harness-plan/harness-done 스킬 디렉터리가 정본이다" >&2; exit 2 ;;
   esac
   case " $VALID_PACKS " in
@@ -89,45 +89,16 @@ has_pack() {
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 TPL="$SCRIPT_DIR/templates"
-# 계획 템플릿(PLAN·REPORT)의 정본은 2026-09-21 부터 custom-skills 의 스킬 디렉터리다(6.5 참조).
+# 계획 템플릿(PLAN·REPORT)의 정본은 2026-09-21 부터 스킬 원본 의 스킬 디렉터리다(6.5 참조).
 # 2026-07-22 (SS3 step-3) 이전에는 `scripts/templates/` 에도 같은 사본이 있었고,
 # 그 사본이 갈라져 신규 레포가 받은 PLAN 템플릿이 plan 게이트를 통과 못 했다 —
 # 같은 드리프트가 레포 사본 28개에서 재발해 2026-09-21 레포 사본 자체를 없앴다.
-# 2026-09-21: ai-readiness-cartography 스코어러 호출 제거 — 그 스킬은 custom-skills 어느 버킷에도
+# 2026-09-21: ai-readiness-cartography 스코어러 호출 제거 — 그 스킬은 스킬 원본 어느 버킷에도
 # 없어 매 부팅마다 "[warn] 미설치" 노이즈만 냈다(2026-06-20 훅 은퇴 뒤 남은 꼬리).
 
 PROJECT_NAME="$(basename "$REPO")"
 
 echo "[info] repo=$PROJECT_NAME${ADD_PACKS[*]:+ add=${ADD_PACKS[*]}}"
-
-# --- 형제 레포 해석 (MM2 step-2, 2026-07-21) -------------------------------
-# (옛 정본 `scripts/sibling_repo.py` 는 없어졌다 — 이 함수가 유일한 구현이다.)
-# 해석 순서: $HARNESS_SIBLING_ROOT → 이 스크립트의 레포 형제
-# → ~/projects → %USERPROFILE%/projects.
-sibling_roots() {
-  local self_repo
-  self_repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." 2>/dev/null && pwd)" || self_repo=""
-  local roots=()
-  [[ -n "${HARNESS_SIBLING_ROOT:-}" ]] && roots+=("$HARNESS_SIBLING_ROOT")
-  [[ -n "$self_repo" ]] && roots+=("$(dirname "$self_repo")")
-  [[ -n "${HOME:-}" ]] && roots+=("$HOME/projects")
-  [[ -n "${USERPROFILE:-}" ]] && roots+=("$USERPROFILE/projects")
-  printf '%s
-' "${roots[@]}"
-}
-
-# 의존물을 못 찾았을 때: 기본은 경고(부트스트랩 자체는 계속 — 그 기기에 없는 게
-# 정상인 선택 기능이다). HARNESS_BOOTSTRAP_STRICT=1 이면 즉시 실패해 CI·검증에서
-# 누락을 잡을 수 있다. 어느 쪽이든 **조용히 지나가지는 않는다**.
-missing_dependency() {
-  local what="$1" hint="$2"
-  if [[ "${HARNESS_BOOTSTRAP_STRICT:-0}" == "1" ]]; then
-    echo "[error] $what 을(를) 찾지 못했다 — $hint" >&2
-    echo "        해석 순서: \$HARNESS_SIBLING_ROOT → 스크립트 레포의 형제 → ~/projects" >&2
-    exit 1
-  fi
-  echo "[warn] $what 없음 — 관련 단계 skip ($hint)"
-}
 
 write_harness_manifest() {
   local manifest_dir="$REPO/.harness"
@@ -152,8 +123,7 @@ else:
     data = {}
 
 # 2026-07-23 (OI1 step-2): `primary_mode`/`modes_enabled`/`mode_kinds` 를 **더 이상 쓰지 않는다**.
-# 갈래 4분기는 2026-07-06 폐지됐고, 이 필드들이 그 어휘를 계속 재생산했다. 소비처는
-# `collect_harness_evidence.infer_role()` 하나뿐인데 산출물 폴더 폴백이 이미 있어 무해하다.
+# 갈래 4분기는 2026-07-06 폐지됐고, 이 필드들이 그 어휘를 계속 재생산했다. 읽는 곳은 없다.
 # 기존 레포의 파일에 남아 있는 값은 지우지 않는다 — 남의 레포 파일을 일괄 수정하지 않는다.
 packs = sorted(set(data.get("packs_added") or []) | set(added))
 data.update(
@@ -173,127 +143,33 @@ print(f"[ok] .harness/manifest.json 갱신{' (packs=' + ','.join(packs) + ')' if
 PY
 }
 
-to_windows_path() {
-  local p="$1"
-  if command -v wslpath >/dev/null 2>&1; then
-    wslpath -w "$p" 2>/dev/null && return
-  fi
-  case "$p" in
-    /mnt/[a-zA-Z]/*)
-      local drive rest
-      drive="${p#/mnt/}"
-      drive="${drive%%/*}"
-      rest="${p#"/mnt/$drive/"}"
-      rest="${rest//\//\\}"
-      printf '%s:\\%s\n' "$(printf '%s' "$drive" | tr '[:lower:]' '[:upper:]')" "$rest"
-      return
-      ;;
-    /[a-zA-Z]/*)
-      local drive rest
-      drive="${p#/}"
-      drive="${drive%%/*}"
-      rest="${p#"/$drive/"}"
-      rest="${rest//\//\\}"
-      printf '%s:\\%s\n' "$(printf '%s' "$drive" | tr '[:lower:]' '[:upper:]')" "$rest"
-      return
-      ;;
-  esac
-  printf '%s\n' "$p"
-}
-
-locate_harness_evidence_repo() {
-  if [[ -n "${HARNESS_EVIDENCE_REPO:-}" && -f "${HARNESS_EVIDENCE_REPO}/scripts/collect_harness_evidence.py" ]]; then
-    printf '%s\n' "$HARNESS_EVIDENCE_REPO"
-    return
-  fi
-  # 이 스크립트는 the-orchestration-repo/harness/scripts/ 에 산다(2026-09-29 h-e 흡수) — 자기 harness/ 를 먼저 본다.
-  local self_repo candidates=()
-  self_repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." 2>/dev/null && pwd)" || self_repo=""
-  [[ -n "$self_repo" ]] && candidates+=("$self_repo")
-  local base
-  while IFS= read -r base; do
-    [[ -n "$base" ]] && candidates+=("$base/the-orchestration-repo/harness")
-  done < <(sibling_roots)
-  for p in "${candidates[@]}"; do
-    if [[ -f "$p/scripts/collect_harness_evidence.py" ]]; then
-      printf '%s\n' "$p"
-      return
-    fi
-  done
-}
-
-run_harness_evidence_collector() {
-  local evidence_repo="$1"
-  (
-    cd "$evidence_repo" || exit 1
-    if command -v py >/dev/null 2>&1; then
-      PYTHONIOENCODING=utf-8 py -3 scripts/collect_harness_evidence.py >/dev/null
-    elif command -v python.exe >/dev/null 2>&1; then
-      PYTHONIOENCODING=utf-8 python.exe scripts/collect_harness_evidence.py >/dev/null
-    elif command -v python >/dev/null 2>&1; then
-      PYTHONIOENCODING=utf-8 python scripts/collect_harness_evidence.py >/dev/null
-    else
-      PYTHONIOENCODING=utf-8 python3 scripts/collect_harness_evidence.py >/dev/null
-    fi
-  )
-}
-
-register_harness_evidence_repo() {
-  local evidence_repo config role repo_win repo_yaml
-  # 임시 경로에 부팅한 레포는 등록하지 않는다 (2026-07-23, OI1 step-4).
-  # 등록은 **영구**인데 검증용 레포는 곧 지워진다 — 그 비대칭이 실제로 쌓였다:
-  # `repos.local.yaml` 에서 죽은 임시 레포 19건이 나왔고 6건은 이전 세션(MM8·SS3)의
-  # 부트스트랩 테스트 잔해였다. 게이트를 검증할 때마다 설정이 더러워지면 검증을 피하게 된다.
-  case "$REPO" in
-    */scratchpad/*|*/Temp/*|*/tmp/*|/tmp/*)
-      echo "[skip] harness evidence 등록 — 임시 경로 (검증용 레포는 영구 등록하지 않는다)"
-      return ;;
-  esac
-  evidence_repo="$(locate_harness_evidence_repo || true)"
-  if [[ -z "$evidence_repo" ]]; then
-    missing_dependency "harness evidence collector" "expected <sibling>/the-orchestration-repo/harness/scripts/collect_harness_evidence.py"
-    return
-  fi
-  # 기기 로컬 레포 목록은 a-o 루트 evidence/ — check_repo_sync·collect 와 같은 자리 (2026-09-29)
-  config="${HARNESS_EVIDENCE_CONFIG:-$(cd "$evidence_repo/.." && pwd)/evidence/repos.local.yaml}"
-  if [[ ! -f "$config" ]]; then
-    echo "[warn] local evidence config 없음 — 등록 skip: $config"
-    echo "       필요하면 harness/evidence/repos.yaml 을 a-o evidence/repos.local.yaml 로 복사해 로컬 경로를 넣어라."
-    return
-  fi
-
-  repo_win="$(to_windows_path "$REPO")"
-  repo_yaml="${repo_win//\\/\\\\}"
-  role="unknown"   # 갈래 분류 폐지(2026-07-23) — evidence collector 가 산출물 폴더로 판정한다
-
-  if grep -Fq "path: \"$repo_win\"" "$config" 2>/dev/null \
-    || grep -Fq "path: \"$repo_yaml\"" "$config" 2>/dev/null \
-    || grep -Fq "name: $PROJECT_NAME" "$config" 2>/dev/null; then
-    echo "[skip] harness evidence repos.yaml 이미 등록됨 ($PROJECT_NAME)"
-  else
-    cat >> "$config" <<EOF
-  - name: $PROJECT_NAME
-    path: "$repo_yaml"
-    role: $role
-EOF
-    echo "[ok] harness evidence repos.yaml 등록 ($PROJECT_NAME → $role)"
-  fi
-
-  if [[ -f "$evidence_repo/scripts/collect_harness_evidence.py" ]]; then
-    run_harness_evidence_collector "$evidence_repo" \
-      && echo "[ok] harness evidence ledger 갱신" \
-      || echo "[warn] harness evidence ledger 갱신 실패 — bootstrap 자체는 완료"
-  fi
-}
-
 create_agents_md() {
   local target="$REPO/AGENTS.md"
-  if [[ -f "$target" ]]; then
-    echo "[skip] AGENTS.md 이미 있음"
+  local output="$target"
+  if [[ -L "$target" || ( -e "$target" && ! -f "$target" ) ]]; then
+    echo "[skip] AGENTS.md 일반 파일 아님"
     return
   fi
+  if [[ -f "$target" ]]; then
+    # 디자인 CLI가 만든 단일 구간만 있으면 원문을 그대로 뒤에 붙인다.
+    if ! python3 - "$target" <<'PY'
+from pathlib import Path
+import sys
+data = Path(sys.argv[1]).read_bytes()
+start = b"<!-- askewly-design:start -->"
+end = b"<!-- askewly-design:end -->"
+only_guide = (data.startswith(start) and data.rstrip(b"\r\n").endswith(end)
+              and data.count(start) == data.count(end) == 1)
+sys.exit(0 if only_guide else 1)
+PY
+    then
+      echo "[skip] AGENTS.md 이미 있음"
+      return
+    fi
+    output=$(mktemp "$target.XXXXXX")
+  fi
 
-  cat > "$target" <<EOF
+  cat > "$output" <<EOF
 # AGENTS.md — $PROJECT_NAME
 
 > Codex 프로젝트 스코프 규칙. 생성: init-ai-readiness.sh
@@ -324,6 +200,11 @@ create_agents_md() {
 - 파일 수·깊이·symbol/reference 중심성이 높아 수정 전 반드시 읽어야 한다.
 - agent가 반복해서 잘못된 파일을 고르거나 local convention을 놓친다.
 EOF
+  if [[ "$output" != "$target" ]]; then
+    printf '\n' >> "$output"
+    cat "$target" >> "$output"
+    mv -- "$output" "$target"
+  fi
   echo "[ok] AGENTS.md skeleton 생성 (Codex 소유 — 독립 운영)"
 }
 
@@ -337,7 +218,6 @@ create_roadmap_md() {
   cat > "$target" <<'EOF'
 # ROADMAP
 
-> 마지막 업데이트: YYYY-MM-DD
 > 상태: {이 레포가 지금 무엇을 하고 있나 한 줄}
 > 북극성: {`CLAUDE.md` 맨 위 「북극성」 절의 한 줄 — 비어 있으면 그것부터 사용자와 세운다}
 > line budget: <=150
@@ -349,19 +229,7 @@ create_roadmap_md() {
 
 ## Active Milestones
 
-<!-- harness:milestone id="M1" status="active" priority="P0" -->
-### M1 — {제목}
-- DoD: {측정 가능한 완료 기준 — 무엇을 돌려 무엇을 확인하면 끝인가}
-- Evidence: {그 확인이 남는 자리 — 테스트·로그·문서 경로}
-- Gap: {왜 이 milestone 이 필요한가}
-- Status: [ ]
-
-<!-- harness:milestone id="M2" status="pending" priority="P1" -->
-### M2 — {제목}
-- DoD: {측정 가능한 완료 기준}
-- Evidence: {경로}
-- Gap: {왜 필요한가}
-- Status: [ ]
+승인된 마일스톤이 생기면 완료 기준과 증거를 등록한다.
 
 ## Next Candidates
 - {아직 active 는 아닌 후보}
@@ -424,6 +292,19 @@ STRUCTURE_HINT="- 무엇을 만들든 계획 먼저, 구현 나중
 - 굵직한 결정은 \`docs/adr/\` 에 ADR 로 보존
 - 이 절은 이 레포에서 실제로 반복되는 규칙으로 채운다(비어 있으면 지운다)"
 
+# 북극성 절 본문 — 규약 §3.1 (정본: ~/projects/the-orchestration-repo/docs/north-star-convention.md)
+NS_BODY='### 북극성
+
+- (미정 — 사용자 확정 문구를 받은 뒤 기록)
+
+### 움직이는 축
+
+- (미정 — 결과 쪽 측정값 2~4개, 사용자 확정 뒤 기록)
+
+> 지금 값 · 재는 법 · 좋아지는 방향 → `docs/vision/NORTH-STAR-detail.md`'
+NS_HEADER='## 북극성 — 사용자 소유, 승인 없이 수정 금지'
+NS_QUOTE='> 이 절은 **사용자 소유**다. 에이전트는 문구 후보를 제안하고, 대화에서 확정 문구를 되읽어 **명시 승인을 받은 뒤에만** 그대로 기록한다. 승인 전 자율 수정 금지. 갱신은 **방향 자체가 바뀔 때만** — Milestone 완료는 여기를 바꾸지 않는다.'
+
 if [[ $FULL -eq 1 ]]; then
   if [[ ! -f "$REPO/CLAUDE.md" ]]; then
     # 북극성 절 양식 (고정 — 2026-07-24 사용자 확정. 여기 찍는 것이 형식 정본):
@@ -440,13 +321,7 @@ cat > "$REPO/CLAUDE.md" <<EOF
 
 > 이 절은 **사용자 소유**다. 에이전트는 문구 후보를 제안하고, 대화에서 확정 문구를 되읽어 **명시 승인을 받은 뒤에만** 그대로 기록한다. 승인 전 자율 수정 금지. 갱신은 **방향 자체가 바뀔 때만** — Milestone 완료는 여기를 바꾸지 않는다.
 
-{이 프로젝트가 무엇을 이루려 하는가 — 한 문장. 아직 없으면 사용자와 정하기 전까지 비워 둔다.}
-
-**성공 모습 (이게 되면 끝)**
-- {관측 가능한 상태로 2~4줄}
-
-**움직이는 축 (무엇을 끌어올리나)**
-- {지금 → 어디로, 무엇으로 재나}
+$NS_BODY
 
 ## 기술 스택
 <!-- TODO: 채우기 전엔 빈 섹션임을 알 수 있게 표시만 두고 지우지 않는다 -->
@@ -481,8 +356,35 @@ EOF
     if grep -q "## ⚠ Judge 규약" "$REPO/CLAUDE.md"; then
       echo "[skip] CLAUDE.md 이미 있음 (Judge 규약 존재)"
     else
-      printf '\n## ⚠ Judge 규약\n%s\n' "$JUDGE_LINE" >> "$REPO/CLAUDE.md"
+      if grep -qU $'\r$' "$REPO/CLAUDE.md"; then  # CRLF 파일이면 append 도 CRLF — 줄끝을 섞지 않는다
+        printf '\r\n## ⚠ Judge 규약\r\n%s\r\n' "$JUDGE_LINE" >> "$REPO/CLAUDE.md"
+      else
+        printf '\n## ⚠ Judge 규약\n%s\n' "$JUDGE_LINE" >> "$REPO/CLAUDE.md"
+      fi
       echo "[ok] CLAUDE.md 기존 — ## ⚠ Judge 규약 append"
+    fi
+    # 북극성 절이 없을 때만 빈 절 삽입 (있으면 절대 건드리지 않는다)
+    # 있는 것으로 보는 꼴: `##`~`####` 레벨의 「북극성」·영문 「North Star」(대소문자 무시).
+    if ! grep -qiE '^#{2,4}[[:space:]]*(북극성|north[[:space:]]*star)' "$REPO/CLAUDE.md"; then
+      NS_TMP="$(mktemp)"
+      NS_FILE="$(mktemp)"
+      # 대상이 CRLF 면 삽입 블록도 CRLF (sed -i 는 GNU/BSD 가 달라 파이프로 변환한다)
+      NS_CR="$(printf '\r')"
+      {
+        printf '%s\n\n%s\n\n%s\n\n' "$NS_HEADER" "$NS_QUOTE" "$NS_BODY"
+      } | if grep -qU $'\r$' "$REPO/CLAUDE.md"; then sed "s/\$/$NS_CR/"; else cat; fi > "$NS_FILE"
+      # 코드펜스(``` · ~~~) 밖의 첫 `## ` 줄 번호. 펜스 밖 `## ` 가 없으면 끝에 붙인다.
+      # (awk 는 줄 번호만 구한다 — Git Bash 의 awk 는 CR 을 먹어 CRLF 파일을 LF 로 바꾸므로 본문은 head/tail 로 옮긴다)
+      NS_LINE="$(awk '/^[[:space:]]*(```|~~~)/ { fence = !fence } !fence && /^## / { print NR; exit }' "$REPO/CLAUDE.md")"
+      if [[ -n "$NS_LINE" ]]; then
+        { head -n "$((NS_LINE - 1))" "$REPO/CLAUDE.md"; cat "$NS_FILE"; tail -n +"$NS_LINE" "$REPO/CLAUDE.md"; } > "$NS_TMP"
+      else
+        if grep -qU $'\r$' "$REPO/CLAUDE.md"; then NS_NL=$'\r\n'; else NS_NL=$'\n'; fi
+        { cat "$REPO/CLAUDE.md"; printf '%s' "$NS_NL"; cat "$NS_FILE"; } > "$NS_TMP"
+      fi
+      cat "$NS_TMP" > "$REPO/CLAUDE.md"
+      rm -f "${NS_TMP:?}" "${NS_FILE:?}"
+      echo "[ok] CLAUDE.md 기존 — ## 북극성 빈 절 삽입 (미정)"
     fi
   fi
 
@@ -762,7 +664,7 @@ playbook 들이 호출하는 외부 권위(API·DB·계산기). 인증 정보는
 |------|------|----------|------|
 | {예: KOSIS} | 통계 조회 | `kosis ...` | `KOSIS_API_KEY` |
 | {예: DART} | 공시 조회 | API 엔드포인트 | `DART_API_KEY` |
-| {예: law-mcp} | 법령 조회 | MCP 도구 | - |
+| {예: example-project} | 법령 조회 | MCP 도구 | - |
 
 ## 인용 형식
 - 결과 인용 시 위 표의 *이름 + 호출 인자 + 결과 한 줄* 박제
@@ -777,10 +679,6 @@ EOF
     echo "[skip] config/sources.md 이미 있음"
   fi
 fi
-
-# ── 7. harness evidence 대상 등록 (기기 로컬 evidence/repos.local.yaml 이 있을 때만) ────────────────────────────────────────────
-echo ""
-register_harness_evidence_repo
 
 echo ""
 # MM8 step-1 (2026-07-21): lazy 부트스트랩(--full 없음)은 `.harness/manifest.json` 만
@@ -797,10 +695,17 @@ if (( ${#missing_scaffold[@]} > 0 )); then
   echo "       전체: 같은 커맨드에 --full · 부분: --add <pack>"
   echo ""
 fi
+if [[ -f "$REPO/CLAUDE.md" ]]; then
+  if ! grep -qiE '^#{2,4}[[:space:]]*(북극성|north[[:space:]]*star)' "$REPO/CLAUDE.md" \
+     || awk 'BEGIN{IGNORECASE=1} /^##+[ \t]*(북극성|north[ \t]*star)/{s=1;next} /^## /{s=0} s' "$REPO/CLAUDE.md" | grep -q '(미정\|{이 프로젝트'; then
+    echo "[warn] 북극성 미정 — CLAUDE.md 「북극성」 절이 비어 있다. 다른 일 전에 사용자와 북극성·축 인터뷰부터 (/harness-bootstrap §5)"
+    echo ""
+  fi
+fi
 echo "다음 단계:"
 echo "  1. CLAUDE.md § 기술 스택 / 개발 명령어 / 작업 방식 채우기"
 echo "  2. CLAUDE.md 맨 위 「북극성」 절 채우기 (문구는 사용자 소유 — 승인 후에만 기록)"
-echo "  3. ROADMAP.md M1~M2 DoD/Evidence 채우기 (150줄 이하)"
+echo "  3. 승인된 마일스톤이 생기면 ROADMAP.md에 완료 기준과 증거 등록 (150줄 이하)"
 echo "  4. 결정이 있거나 무감독으로 길게 갈 일이면 사용자가 /harness-plan 을 친다, 그 외는 그냥 진행 — 필요한 문서(PRD·DOMAIN·references 등)는 그때 --add 로 깔린다"
 echo "  운영: ROADMAP/BACKLOG 쓰기는 하네스 흐름(/harness-done) 소유, session-end 는 read-only handoff"
 echo ""

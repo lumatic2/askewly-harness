@@ -24,7 +24,7 @@ v2(세션 소유 블록)는 「남의 할 일」이라는 개념을 만들었다
 수명:
 - 할 일은 14일 동안 추가·수정이 없으면 레포 백로그 「오래된 할 일」로 내린다(「아직 유효」 확인으로 날짜를
   갱신하는 장치는 없다 — 같은 본문을 다시 넣어도 날짜는 그대로다).
-- 기다리는 일은 조건의 날짜 + 7일이 지나면 「오래된 할 일」로. 날짜 없는 기다리는 일은 백로그 「기다리는 일」로.
+- 기다리는 일은 조건의 날짜가 되면 다음 병합이 할 일로 바꾼다. 못 바꾼 채 7일이 더 지난 것만 「오래된 할 일」로. 날짜 없는 기다리는 일은 백로그 「기다리는 일」로.
 - 최근 작업 줄은 7일. 같은 작업 이름이면 교체(체크포인트 뒤 끝내기).
 - 「만료」 절은 없다.
 
@@ -87,7 +87,7 @@ LOCK_NAME = "HANDOFF.lock"
 LOCK_WAIT_SEC = 20
 WAIT_MARK = "⏳"
 DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
-MONITORED_RE = re.compile(r"oss-contribute followup|상류 응답|메인테이너[^—]{0,40}(답|응답|리뷰)")
+MONITORED_RE = re.compile(r"oss-contribute (?:followup|답장 확인)|상류 응답|메인테이너[^—]{0,40}(답|응답|리뷰)")
 TODO_DAYS = 14
 WAIT_GRACE_DAYS = 7
 RECENT_DAYS = 7
@@ -169,7 +169,7 @@ def parse_input(text: str) -> Ops:
     # BOM(U+FEFF)과, BOM 바이트 EF BB BF 를 Latin-1 로 읽었다 UTF-8 로 다시 보낸 글자(ï»¿)를 줄마다 벗긴다 —
     # PowerShell `Get-Content -Raw | python` 이 첫 줄 앞에 남겨 같은 항목이 중복 줄로 들어간 실측(누적 4회).
     for raw in text.splitlines():
-        line = raw.replace("﻿", "").replace("ï»¿", "").rstrip()
+        line = raw.replace("\ufeff", "").replace("ï»¿", "").rstrip()
         if not line.strip():
             continue
         if line.startswith("## ") or line.startswith("### "):
@@ -221,7 +221,7 @@ def parse_resolve(raw: str) -> tuple[str, str]:
 
 def section_lines(text: str, header: str) -> list[str]:
     """절의 `- ` 줄(「없음.」 제외)."""
-    lines = text.lstrip("﻿").splitlines()
+    lines = text.lstrip("\ufeff").splitlines()
     try:
         start = lines.index(header)
     except ValueError:
@@ -267,7 +267,7 @@ def _item(line: str, today: dt.date, block_dates: dict[str, dt.date]) -> dict | 
 
 
 def parse_existing(text: str, today: dt.date) -> State:
-    text = text.lstrip("﻿")
+    text = text.lstrip("\ufeff")
     st = State()
     if not text.strip():
         return st
@@ -440,7 +440,10 @@ def _match(items: list[dict], part: str) -> list[dict]:
     return [it for it in items if part in it["text"]]
 
 
-def merge(existing: str, tag: str, machine: str, ops: Ops, today: dt.date) -> Result:
+def merge(existing: str, tag: str, machine: str, ops: Ops, today: dt.date,
+          stale_keys: set[str] | None = None) -> Result:
+    """stale_keys — linked worktree 의 낡은 HANDOFF 사본에 든 할 일·기다리는 일 본문 키(norm).
+    추가 입력 중 이 집합에 있고 main HANDOFF 에는 없는 것은 main 이 그 사이 지운 옛 할 일이라 넣지 않는다."""
     notes: list[str] = list(ops.rejected)
     st = parse_existing(existing, today)
     pool = st.todos + st.waits  # 순서 보존용 참조 — 아래에서 다시 나눈다
@@ -481,8 +484,15 @@ def merge(existing: str, tag: str, machine: str, ops: Ops, today: dt.date) -> Re
         completions.append(f"완료: {body} ({src}) — {evidence}")
         notes.append(f"완료 처리: {body} ({src}) — {evidence}" + (f" (같은 본문 {len(hits)}줄)" if len(hits) > 1 else ""))
     # 추가 — 같은 본문이면 아무 일도 안 한다(날짜 갱신 없음)
-    adds, backlog_waits = split_backlog(ops.adds)
     seen = {norm(it["text"]) for it in pool}
+    add_inputs: list[str] = []
+    for a in ops.adds:
+        key = norm(a)
+        if stale_keys and key and key in stale_keys and key not in seen:
+            notes.append(f"건너뜀 — 갈래 사본에만 있던 옛 할 일(main 에서 이미 빠짐): {strip_tails(a)[:60]}")
+            continue
+        add_inputs.append(a)
+    adds, backlog_waits = split_backlog(add_inputs)
     fresh: list[dict] = []
     for a in adds:
         key = norm(a)
@@ -576,7 +586,7 @@ def backlog_path(root: Path) -> Path:
 def add_backlog_lines(text: str, header: str, items: list[str]) -> tuple[str, int]:
     """백로그 절(header)에 완성된 `- …` 줄을 덧붙인다(같은 본문은 건너뜀). 관리 절은 첫 비관리 `## ` 앞에 둔다 —
     `roadmap_sync.compact` 가 파일 끝에 월별 절을 덧붙이므로 끝에 두면 섞인다. → (새 본문, 추가 수)."""
-    text = text.lstrip("﻿")
+    text = text.lstrip("\ufeff")
     lines = text.splitlines() if text.strip() else [
         "# BACKLOG", "", "> Compressed milestone archive. ROADMAP.md is capped at 150 lines.", "", "## Completed"]
     managed = (BACKLOG_WAIT_H, BACKLOG_OLD_H)
@@ -694,11 +704,72 @@ def _write(path: Path, text: str) -> None:
     os.replace(tmp, path)
 
 
+def _claude_md_line(root):
+    """병합 끝에 CLAUDE.md 점검 한 줄을 늘 찍는다 — 마감 42건 중 10건이 점검을 안 돌리고 「건너뜀」도 안 적었다
+    (2026-11-22 재측정). 문구 대신 출력이 있게 한다. 실패해도 병합 결과는 바꾸지 않는다."""
+    import subprocess
+    script = Path(__file__).with_name("claude_md_check.py")
+    if not (Path(root) / "CLAUDE.md").is_file() or not script.is_file():
+        return
+    try:
+        r = subprocess.run([sys.executable, str(script), "--root", str(root)], capture_output=True, timeout=60)
+        out = r.stdout.decode("utf-8", errors="replace").strip()
+    except Exception as exc:  # noqa: BLE001
+        out = f"CLAUDE.md 점검: 실행 실패({type(exc).__name__}) — 완료 메시지에는 건너뜀"
+    if out:
+        print("[claude-md] " + out.replace("\n", "\n[claude-md] "))
+
+
+def _tmp_age_line(root, work="unknown", owner="unknown"):
+    """병합 끝에 tmp 의 7일 넘은 폴더·크기를 알린다(지우지 않는다 — example-site 요청 D, 2026-11-22)."""
+    script = Path(__file__).with_name("tmp_age.py")
+    for command in ([str(script), "--root", str(root)],
+                    [str(script.with_name("usage.py")), "--root", str(root), "--work", work, "--owner", owner]):
+        if not Path(command[0]).is_file():
+            continue
+        try:
+            r = subprocess.run([sys.executable, *command], capture_output=True, timeout=40)
+            out = r.stdout.decode("utf-8", errors="replace").strip()
+        except Exception:  # noqa: BLE001 — 알림일 뿐, 병합을 막지 않는다
+            continue
+        if out:
+            print("[size] " + out)
+
+
+def _scratch_line(root):
+    script = Path(__file__).with_name("scratch.py")
+    if not script.is_file():
+        return
+    try:
+        r = subprocess.run([sys.executable, str(script), "--root", str(root)], capture_output=True, timeout=40)
+        out = r.stdout.decode("utf-8", errors="replace").strip()
+    except Exception:  # noqa: BLE001
+        return
+    if out:
+        print("[scratch] " + out)
+
+
+def _tmp_sweep_line(root):
+    """ROADMAP 에 active milestone 이 없는 레포만 tmp 의 7일 넘은 항목을 보고한다(milestone 마감이 tmp 를 비울 일이 없는 레포용).
+    판정이 불확실하면 아무것도 안 한다. 실패해도 병합 결과는 바꾸지 않는다."""
+    script = Path(__file__).with_name("tmp_sweep.py")
+    if not script.is_file():
+        return
+    try:
+        r = subprocess.run([sys.executable, str(script), "--root", str(root)], capture_output=True, timeout=120)
+        out = r.stdout.decode("utf-8", errors="replace").strip()
+    except Exception:  # noqa: BLE001
+        return
+    if out:
+        print("[tmp] " + out)
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--root", default=".")
     ap.add_argument("--tag", required=True, help="작업 이름(계획서 slug·워크트리 브랜치 등, '·' '[' ']' '(' ')' 금지)")
     ap.add_argument("--machine", default=None)
+    ap.add_argument("--run-waits", action="store_true", help="Run reviewed due Python commands")
     ap.add_argument("--pull", action="store_true", help="병합 전 git pull --ff-only (실패는 경고)")
     ap.add_argument("--today", default=None)
     ap.add_argument("--resolve", action="append", default=[], type=parse_resolve, metavar="할일일부=근거",
@@ -719,13 +790,116 @@ def main(argv: list[str] | None = None) -> int:
     ops = parse_input(sys.stdin.read() if not sys.stdin.isatty() else "")
     ops.completes.extend(args.resolve)
     pre_notes = lint_todos(ops.adds, root)
+    pre_notes += wake_waits(root, path, today, ops, args.run_waits)
+    stale_keys = worktree_copy_keys(Path(args.root), root, today)
     with Lock(root):
-        return _merge_locked(args, ops, root, path, today, pre_notes)
+        rc = _merge_locked(args, ops, root, path, today, pre_notes, stale_keys)
+        _claude_md_line(root)
+        _scratch_line(Path(args.root).resolve())
+        _tmp_age_line(Path(args.root).resolve(), args.tag, os.environ.get("CODEX_THREAD_ID") or os.environ.get("CLAUDE_SESSION_ID") or os.environ.get("ORCA_TERMINAL_HANDLE") or "unknown")
+        return rc
 
 
-def _merge_locked(args, ops: Ops, root: Path, path: Path, today: dt.date, pre_notes: list[str]) -> int:
+RUN_RE = re.compile(r"실행: `([^`]+)`")
+WAKE_TIMEOUT = 600
+
+
+def _wake_slug(text: str) -> str:
+    body = text.split("—", 1)[1] if "—" in text else text
+    body = RUN_RE.sub("", body)
+    slug = re.sub(r"[^0-9A-Za-z가-힣]+", "-", body).strip("-")
+    return slug[:40].rstrip("-") or "wait"
+
+
+def wake_waits(root: Path, path: Path, today: dt.date, ops: Ops, run_waits=False) -> list[str]:
+    """날짜가 지난 기다리는 일을 깨운다(2026-11-22 사용자: 「말 안 하면 알아서 못 한다」).
+
+    - 「실행: (백틱 python 명령)」이 붙은 것: 마감이 그 명령을 돌려 `research/<오늘>-깬일-<slug>.md` 에 출력을 남기고,
+      기다리는 일을 「깬 일 결과 판정」 할 일로 바꾼다(판정은 사람·다음 세션 몫 — 숫자는 이미 있다).
+    - `실행:` 이 없는 것: 「깬 일(<날짜>)」 할 일로 바꾼다 — 7일 뒤 백로그로 조용히 사라지지 않게.
+    명령은 `python` 으로 시작하는 것만 돈다. 실패해도 마감을 막지 않는다(결과 문서에 exit 를 적는다).
+    """
+    import shlex
+    if not path.exists():
+        return []
+    try:
+        st = parse_existing(path.read_text(encoding="utf-8"), today)
+    except Exception:  # noqa: BLE001
+        return []
+    notes = []
+    for it in st.waits:
+        text = it["text"]
+        d = wait_date(text)
+        if d is None or d > today:
+            continue
+        action = strip_tails(text.split("—", 1)[1] if "—" in text else text).strip()
+        cmds = RUN_RE.findall(text)
+        if cmds and not run_waits:
+            notes.append(f"실행 보류: {d.isoformat()} — 명령 검토 후 --run-waits")
+            continue
+        plain = " ".join(RUN_RE.sub("", action).split())
+        if not cmds:
+            ops.completes.append((text, f"깬 일 → 할 일로 옮김 {today.isoformat()}"))
+            ops.adds.append(f"깬 일({d.isoformat()}): {plain}")
+            notes.append(f"깬 일 → 할 일: {plain[:60]}")
+            continue
+        rel = f"research/{today.isoformat()}-깬일-{_wake_slug(text)}.md"
+        out = [f"# 깬 일 실행 결과 — {today.isoformat()}", "", f"> 기다리는 일: {text}", "> 실행: session-end `handoff_merge.py` 의 깬 일 처리(자동). 판정은 HANDOFF 할 일로 남는다.", ""]
+        codes = []
+        for cmd in cmds:
+            parts = shlex.split(cmd)
+            if not parts or parts[0] not in ("python", "python3"):
+                out += [f"## `{cmd}`", "", "돌리지 않음 — `python` 으로 시작하는 명령만 자동 실행한다.", ""]
+                codes.append("건너뜀")
+                continue
+            parts[0] = sys.executable
+            parts = [os.path.expanduser(x) if x.startswith("~") else x for x in parts]
+            try:
+                r = subprocess.run(parts, cwd=str(root), capture_output=True, timeout=WAKE_TIMEOUT,
+                                   env=dict(os.environ, PYTHONUTF8="1", PYTHONIOENCODING="utf-8"))
+                body = (r.stdout + r.stderr).decode("utf-8", errors="replace")
+                code = str(r.returncode)
+            except subprocess.TimeoutExpired:
+                body, code = f"시간 초과({WAKE_TIMEOUT}초)", "시간 초과"
+            except OSError as exc:
+                body, code = f"실행 실패: {exc}", "실행 실패"
+            lines = body.splitlines()
+            if len(lines) > 300:
+                lines = lines[:300] + [f"… ({len(lines) - 300}줄 생략)"]
+            out += [f"## `{cmd}` — exit {code}", "", "```", *lines, "```", ""]
+            codes.append(code)
+        try:
+            dest = root / rel
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_text("\n".join(out), encoding="utf-8", newline="\n")
+            append_with(root, rel)
+        except OSError as exc:
+            notes.append(f"깬 일 결과 쓰기 실패({exc}) — 기다리는 일은 그대로 둔다")
+            continue
+        ops.completes.append((text, f"깬 일 실행 {rel}"))
+        ops.adds.append(f"깬 일 결과 판정: {plain} — 결과 `{rel}` (exit {', '.join(codes)})")
+        notes.append(f"깬 일 실행 → {rel} (exit {', '.join(codes)})")
+    return notes
+
+
+def worktree_copy_keys(wt_root: Path, main_root: Path, today: dt.date) -> set[str]:
+    """linked worktree 자신의 HANDOFF.md 에 든 할 일·기다리는 일 본문 키. main 체크아웃으로 병합할 때만(아니면 빈 집합)."""
+    try:
+        if wt_root.resolve() == main_root.resolve():
+            return set()
+        copy = wt_root / "HANDOFF.md"
+        if not copy.is_file():
+            return set()
+        st = parse_existing(copy.read_text(encoding="utf-8"), today)
+    except OSError:
+        return set()
+    return {norm(it["text"]) for it in st.todos + st.waits}
+
+
+def _merge_locked(args, ops: Ops, root: Path, path: Path, today: dt.date, pre_notes: list[str],
+                  stale_keys: set[str] | None = None) -> int:
     existing = path.read_text(encoding="utf-8") if path.exists() else ""
-    res = merge(existing, args.tag, args.machine or machine_label(), ops, today)
+    res = merge(existing, args.tag, args.machine or machine_label(), ops, today, stale_keys)
     notes = pre_notes + res.notes
     if res.backlog_waits or res.backlog_old:
         bpath = backlog_path(root)

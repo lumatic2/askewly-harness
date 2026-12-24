@@ -85,7 +85,7 @@ def diagnose(root: Path) -> dict:
             rels = [str(p.relative_to(root)).replace("\\", "/") for p in files]
             try:
                 # -z: 비ASCII 파일명을 git 이 따옴표로 감싸 오탐하는 것을 막는다
-                # (2026-07-23 comento-accounting 한글 보고서 false positive)
+                # (2026-07-23 example-project 한글 보고서 false positive)
                 out = run(["git", "ls-files", "-z", "--"] + rels, root)
                 tracked = {s for s in out.stdout.split(chr(0)) if s}
             except (OSError, subprocess.SubprocessError):
@@ -106,7 +106,7 @@ def apply_fix(root: Path) -> str:
 
     # 이전 시도가 남긴 잘못된 negation 제거.
     # NEGATION 도 함께 걷어낸다 — gitignore 는 *마지막에 매칭된 규칙*이 이기므로
-    # negation 이 `archive/*` 보다 앞에 있으면 무력하다(2026-07-23 knowledge-graph 실측).
+    # negation 이 `archive/*` 보다 앞에 있으면 무력하다(2026-07-23 example-graph 실측).
     # 아래에서 항상 파일 끝에 다시 붙인다.
     drop = STALE | {NEGATION} | {c.strip() for c in COMMENT if c.strip()}
     lines = [ln for ln in lines if ln.strip() not in drop]

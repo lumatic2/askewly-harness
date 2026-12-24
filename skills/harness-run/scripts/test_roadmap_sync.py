@@ -592,7 +592,7 @@ def test_selfcheck_refuses_to_write_when_lines_would_be_lost():
 
 
 def test_title_travels_with_the_block_when_it_is_not_a_heading():
-    # 플릿 실측 10건(toolshelf 8·knowledge-graph 2)은 마커 다음 줄이 `### 제목` 이
+    # 플릿 실측 10건(toolshelf 8·example-graph 2)은 마커 다음 줄이 `### 제목` 이
     # 아니라 굵은 글씨·불릿이다. 이들은 no-op 대상이 아니라 정상 이동 대상이다.
     def case(root: Path):
         (root / "ROADMAP.md").write_text(
@@ -958,3 +958,61 @@ def test_drop_is_idempotent_and_not_found_fails():
             assert roadmap_sync.main(["drop", "--milestone", "M9", "--evidence", "e", "--reason", "r"]) == 1
 
     run_in_tmp(case)
+
+
+# --- 다른 브랜치에 있는 계획서 포인터 (2026-12-09, adofai M14 마감 마찰) ---
+
+
+def _git(root: Path, *args: str) -> None:
+    import subprocess
+    subprocess.run(
+        ["git", "-C", str(root), "-c", "user.name=t", "-c", "user.email=t@example.invalid", *args],
+        check=True, capture_output=True,
+    )
+
+
+def _repo_with_branch_plan(root: Path, branch: str, line: str, plan_on_branch: bool = True) -> None:
+    _git(root, "init", "-q")
+    (root / "ROADMAP.md").write_text(ROADMAP + "\n" + line + "\n", encoding="utf-8")
+    (root / "keep.txt").write_text("x", encoding="utf-8")
+    _git(root, "add", ".")
+    _git(root, "commit", "-qm", "init")
+    _git(root, "checkout", "-q", "-b", branch)
+    (root / "plans").mkdir(exist_ok=True)
+    (root / "plans" / "x.md").write_text("plan", encoding="utf-8")
+    if plan_on_branch:
+        _git(root, "add", "plans/x.md")
+        _git(root, "commit", "-qm", "plan")
+    (root / "plans" / "x.md").unlink()
+    _git(root, "checkout", "-q", "-")
+
+
+def test_pointer_on_named_branch_is_not_dangling():
+    def case(root: Path):
+        _repo_with_branch_plan(root, "m13-oracle-speed", "- Plan: 브랜치 `m13-oracle-speed` 의 plans/x.md")
+        assert _lint_errors(root) == []
+        code, out = _repair(root)
+        assert code == 0, out
+
+    run_in_tmp(case)
+
+
+def test_pointer_on_branch_still_dangling_without_branch_mark_or_file():
+    def case(root: Path):
+        _repo_with_branch_plan(root, "m13-oracle-speed", "- Plan: plans/x.md")
+        assert any("plans/x.md" in e for e in _lint_errors(root))
+
+    run_in_tmp(case)
+
+    def case2(root: Path):
+        _repo_with_branch_plan(root, "m13-oracle-speed", "- Plan: 브랜치 `m13-oracle-speed` 의 plans/x.md",
+                               plan_on_branch=False)
+        assert any("plans/x.md" in e for e in _lint_errors(root))
+
+    run_in_tmp(case2)
+
+    def case3(root: Path):
+        _repo_with_branch_plan(root, "m13-oracle-speed", "- Plan: branch `nope` plans/x.md")
+        assert any("plans/x.md" in e for e in _lint_errors(root))
+
+    run_in_tmp(case3)

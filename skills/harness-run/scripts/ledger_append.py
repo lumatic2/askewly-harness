@@ -298,7 +298,7 @@ def stage_completion_summary(ledger: Path, task_id: str, summary: str | None = N
 
     구 notify_completion 은 task_completed append 마다 "✅ 작업 완료"를 발사했는데,
     여러 milestone 을 연쇄로 도는 세션에서는 중간 완료가 전체 완료처럼 읽혔다
-    (2026-07-19 00:49 discord-agents·ui-dictionary 실측). 여기서는 사용자용 요약만
+    (2026-07-19 00:49 example-bot·example-site 실측). 여기서는 사용자용 요약만
     work.json `completion_summary` 에 적재하고, 최종 "✅ 작업 완료" 알림은 Stop 훅
     (harness_continuation_hook.maybe_notify_final_completion)이 "active_work_id 가
     completed 를 가리키고 다른 active work 가 없다"는 조건에서 1회 발사한다.
@@ -323,6 +323,12 @@ def stage_completion_summary(ledger: Path, task_id: str, summary: str | None = N
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     ledger = Path(args.ledger)
+    if args.command in ("close", "complete"):
+        import site_completion
+        for root in {Path.cwd().resolve(), ledger.resolve().parent.parent}:
+            problem = site_completion.check(root, args.task_id)
+            if problem:
+                return fail(problem)
     prior = load_records(ledger)
 
     if args.command == "close":

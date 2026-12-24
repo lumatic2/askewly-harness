@@ -14,14 +14,14 @@ Usage:
   report_close.py archive/reports/2026-07-21-hq3-....md --task-id HQ3 --root . \
       [--worker <이름>] [--verifier <이름>] [--summary "<사용자용 한 문장>"]
 
-보고서 §3(증거) 파싱 계약: `실표면:` 줄(surface smoke — 없으면 'none — <이유>'),
-`재현:` 줄(독립 재실행 커맨드), `감사:` 줄(마감 감사 결과 — 안 돌았으면 'none — <사유>',
-ADR 0015 §6)이 필수다. 템플릿이 이 세 줄을 안내한다.
+완료 노트 파싱 계약(2026-11-22 M33 마감-5): 노트 어디서든 `한 것:`·`못 한 것:`·`확인 방법:` 세 줄이
+필수다(없거나 템플릿 표식 그대로면 거부). 섹션 제목은 요구하지 않는다. 구 필수 줄 `실표면:`·`재현:`·
+`감사:` 는 요구하지 않되 있으면 그대로 받아 원장에 옮긴다(`실표면:` 없으면 'none — 실표면 줄 없음',
+`재현:` 없으면 `확인 방법:` 값). 템플릿이 이 세 줄을 안내한다.
 
 §3 자동 증거 블록(2026-11-16): git 레포면 `harness-done/bin/report_evidence.py` 가 쓴 표식 블록이 있어야 하고
 그 `기준 HEAD` 가 현재 HEAD 여야 한다 — 손으로 옮겨 적은 커밋·수치가 낡는 것을 막는다.
-스위트 대조(2026-11-06): git 레포면 `.harness/suite-gate.json`(harness-done/bin/suite_gate.py 가
-쓴다)이 현재 HEAD 의 pass·none·waived 여야 닫힌다. waived 면 §3 `스위트:` 줄도 필수다.
+스위트 실행 기록은 닫기 요건이 아니다(2026-11-22 M33 — 스위트 대조 은퇴).
 """
 
 from __future__ import annotations
@@ -183,6 +183,13 @@ UNVERIFIED_DECLARATION = "구현됨·미검증:"
 # 구 계약에서 kg 인입은 `harness-done/SKILL.md` 의 번호 밖 불릿에 "non-blocking" 으로만
 # 있었다. 그래서 빠뜨려도 **아무도 모른 채 보고서가 정상으로 닫혔다**(M5 실측, n=1).
 # 규율을 늘리는 게 아니라 누락을 관측 가능하게 만든다 — `없음` 은 그대로 통과시킨다.
+DONE_PREFIX = "한 것"
+NOT_DONE_PREFIX = "못 한 것"
+HOW_PREFIX = "확인 방법"
+NOTE_LINES_HELP = (
+    "완료 노트는 세 줄이다 — `한 것: <이번에 된 것>` · `못 한 것: <못 채운 것, 없으면 없음>` · "
+    "`확인 방법: <다시 확인하는 커맨드·절차>` (templates/REPORT_TEMPLATE.md)"
+)
 HARVEST_PREFIX = "수확"
 HARVEST_HELP = (
     "§3 증거에 `수확:` 줄이 필요하다 — 이 milestone 에서 kg(지식 그래프)로 올릴 후보를 적는다.\n"
@@ -229,14 +236,24 @@ def unevaluable_error(evidence_body: str, surface_smoke: str) -> str:
     if UNEVALUABLE_DECLARATION in evidence_body.replace("*", "").replace("_", ""):
         return ""
     hits = []
+    in_auto_block = False
     for line in evidence_body.splitlines():
         stripped = line.strip()
+        # report_evidence 자동 블록(기계가 쓴 사실 줄) 안은 검사하지 않는다 (M33 리뷰)
+        if "자동 증거 시작" in stripped:
+            in_auto_block = True
+            continue
+        if "자동 증거 끝" in stripped:
+            in_auto_block = False
+            continue
+        if in_auto_block:
+            continue
         if not stripped or stripped.startswith("|--"):
             continue
         if strip_markers(stripped).startswith(HARVEST_PREFIX + ":"):
             continue  # `수확:` 은 검사 결과 서술이 아니라 분류 판정이다 (M6 D1/B2)
-        if strip_markers(stripped).startswith(("감사:", "리뷰:")):
-            # 다른 자리(감사자·리뷰어)의 처분 줄이다. `감사: none — …` 에 스폰 조건 이름(「평가 못 함」)을
+        if strip_markers(stripped).startswith(("감사:", "리뷰:", NOT_DONE_PREFIX + ":", DONE_PREFIX + ":", HOW_PREFIX + ":")):
+            # 다른 자리(감사자·리뷰어)의 처분 줄이다. `못 한 것:` 은 그 자체가 못 한 일을 표면화하는 줄이다(M33 마감-5). `감사: none — …` 에 스폰 조건 이름(「평가 못 함」)을
             # 적었다가 거부되는 함정이 SKILL 경고문으로만 막혀 있었다(2026-09-22 실측 → 2026-11-16 코드로).
             continue
         if any(signal in stripped for signal in UNEVALUABLE_SIGNALS):
@@ -253,6 +270,9 @@ def unevaluable_error(evidence_body: str, surface_smoke: str) -> str:
     )
 
 
+LOCAL_RECORDS_MARKER = Path(".harness") / "local-records"  # approve_harness_plan.py 와 같은 표식
+
+
 def durability_error(root: Path, report_path: Path) -> str | None:
     """완료 노트가 git 에 남는지 검사. 남지 않으면 사유 문자열, 정상이면 None.
 
@@ -265,6 +285,11 @@ def durability_error(root: Path, report_path: Path) -> str | None:
         rel = report_path.relative_to(root)
     except ValueError:
         return None  # 레포 밖 경로는 이 계약의 대상이 아니다
+    if (root / LOCAL_RECORDS_MARKER).is_file():
+        # 기록 로컬 전용 레포(마찰 122, 2026-11-22 사용자 결정) — 완료 노트를 일부러 git 밖에 둔다
+        print(f"note: 기록 로컬 전용 레포({LOCAL_RECORDS_MARKER.as_posix()}) — 완료 노트 추적 검사를 건너뛴다: {rel}",
+              file=sys.stderr)
+        return None
     try:
         inside = subprocess.run(["git", "rev-parse", "--is-inside-work-tree"],
                                 cwd=root, capture_output=True, text=True, timeout=15)
@@ -292,66 +317,15 @@ def durability_error(root: Path, report_path: Path) -> str | None:
     ])
 
 
-def suite_gate_check(root: Path, evidence_body: str) -> tuple[str | None, str | None]:
-    """(거부 사유, 통과 요약). 마감 직전 스위트 실행 기록을 현재 HEAD 와 대조한다(2026-11-06).
-
-    git 레포가 아니면 대조할 HEAD 가 없어 경고만 하고 넘긴다 — durability_error 와 같은 이유로
-    git 문제로 작업을 볼모 잡지 않는다.
-    """
-    command = f'python "{Path(__file__).resolve().parents[2] / "harness-done" / "bin" / "suite_gate.py"}" --root "{root}"'
-    try:
-        out = subprocess.run(["git", "-C", str(root), "rev-parse", "HEAD"], capture_output=True,
-                             text=True, encoding="utf-8", errors="replace", timeout=30)
-    except (OSError, subprocess.SubprocessError):
-        out = None
-    if out is None or out.returncode != 0:
-        print(f"warning: HEAD 를 읽지 못해 스위트 기록을 대조하지 않았다: {root}", file=sys.stderr)
-        return None, None
-    head = out.stdout.strip()
-
-    try:
-        record = json.loads((root / ".harness" / "suite-gate.json").read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return f"스위트 실행 기록이 없다 — 닫기 전에 돌린다: {command}", None
-    status = record.get("status")
-    # 덮음 판정은 suite_gate.record_scope 한 곳에만 둔다(M28 D10) — 같은 커밋이거나 기록 파일만 바뀐 커밋이면 덮인다
-    sys.path.insert(0, str(EVIDENCE_TOOL.parent))
-    try:
-        import suite_gate
-    finally:
-        sys.path.pop(0)
-    covered, why = suite_gate.record_scope(root, record=record)
-    if not covered:
-        return f"스위트 기록이 다른 커밋의 것이다({str(record.get('head'))[:9]} ≠ {head[:9]}, {why}) — 다시 돌린다: {command}", None
-    note = "" if why == "같은 커밋" else f" — {why}"
-    if status == "waived":
-        if not is_unfilled(extract_line(evidence_body, "스위트")):
-            return f"스위트를 면제했으면 §3 에 `스위트: waived — <사유>` 줄이 필요하다 (기록된 사유: {record.get('reason')})", None
-        return None, f"스위트 면제: {record.get('reason')}{note}"
-    if status == "none":
-        return None, f"스위트 없음: {record.get('reason')}{note}"
-    if status == "pass":
-        return None, f"스위트 통과: {record.get('command')} (dirty {record.get('dirty')}){note}"
-    if status == "fail":
-        # 알려진 실패만 남은 실패는 면제 없이 덮는다(M32 V-4) — 판정은 suite_gate 한 곳에
-        known_ok, known_why, _ = suite_gate.known_failures_cover(root, record)
-        if known_ok:
-            # 결정 로그: 세션이 목록에 넣은 줄을 §3 에 적어 사용자가 뒤집을 수 있게 한다 — waived 와 같은 수준으로 강제
-            if not is_unfilled(extract_line(evidence_body, "스위트")):
-                return (f"알려진 실패로 덮이는 스위트는 §3 에 `스위트: 알려진 실패 — <목록에 넣은 줄>` 이 필요하다 ({known_why})", None)
-            return None, f"스위트 실패가 알려진 실패뿐: {known_why} ({suite_gate.KNOWN_FAILURES.as_posix()}){note}"
-    return f"스위트가 실패 상태다({record.get('command')}, exit {record.get('exit_code')}) — 고치고 다시 돌린다: {command}", None
-
-
 EVIDENCE_TOOL = Path(__file__).resolve().parents[2] / "harness-done" / "bin" / "report_evidence.py"
 
 
 def evidence_block_error(root: Path, text: str) -> str | None:
     """§3 자동 증거 블록이 현재 HEAD 기준인지 본다(2026-11-16).
 
-    커밋 범위·HEAD·트리·스위트·산출물 추적 줄은 `report_evidence.py` 가 쓴다 — 손으로 옮겨 적은
+    커밋 범위·HEAD·트리·산출물 추적 줄은 `report_evidence.py` 가 쓴다 — 손으로 옮겨 적은
     수치·낡은 커밋 기준 증거가 30일 감사 막는 지적의 큰 몫이었다. git 레포가 아니면 대조할 HEAD 가
-    없어 넘긴다(suite_gate_check 와 같은 이유).
+    없어 넘긴다(durability_error 와 같은 이유 — git 문제로 작업을 볼모 잡지 않는다).
     """
     try:
         out = subprocess.run(["git", "-C", str(root), "rev-parse", "HEAD"], capture_output=True,
@@ -361,7 +335,7 @@ def evidence_block_error(root: Path, text: str) -> str | None:
     if out.returncode != 0:
         return None
     head = out.stdout.strip()
-    command = f'python "{EVIDENCE_TOOL}" --root "{root}" --base <milestone 시작 직전 커밋> --plan <계획서> --changeset <경로> --write <노트>'
+    command = f'python "{EVIDENCE_TOOL}" --root "{root}" --base <milestone 시작 직전 커밋> --plan <계획서> --write <노트>'
     sys.path.insert(0, str(EVIDENCE_TOOL.parent))
     try:
         import report_evidence
@@ -380,6 +354,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("report", type=Path)
     parser.add_argument("--task-id", required=True)
     parser.add_argument("--root", type=Path, default=Path("."))
+    parser.add_argument("--session")
     parser.add_argument("--worker", default=None)
     parser.add_argument("--verifier", default=None)
     parser.add_argument("--summary", default=None)
@@ -389,8 +364,70 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--milestone-id", default=None,
                         help="--drop 에서 기록할 milestone id (기본 = --task-id)")
     args = parser.parse_args(argv)
+    import harness_stop as stop
+    with stop.lock(args.root):
+        return _close(args)
+
+
+def continuation_problem(args, work: dict, session: dict) -> str | None:
+    """이어가기 기록이 붙은 work 를 지금 닫지 못하는 이유와 푸는 법. 닫을 수 있으면 None (판정은 `harness_stop.assess`)."""
+    import harness_stop as stop
+    import harness_work_state as state
+
+    if not args.session:
+        return "이어가기 기록이 붙은 work 다 — `--session <runtime>:<세션 UUID>` 를 같이 준다"
+    if session.get("owner") != args.session:
+        return (f"이어가기 기록의 주인이 다른 세션이다({session.get('owner') or '기록 없음'}) — 이어받고 닫는다: "
+                f"`harness_work_state.py resume --root . --work-id {work.get('work_id')} --session {args.session}`")
+    decision, phase, ready = stop.assess(args.root, session)
+    if (decision, phase, ready) == ("continue", "DONE", ["close"]):
+        return None
+    if phase in ("cancelled", "unknown", "boundary"):
+        return stop.leftover(session, args.session) or f"문서화된 정지가 남아 있다: stop_reason={work.get('stop_reason')}"
+    if phase == "RUN":
+        plan = state.resolve_repo_path(args.root, work.get("plan_path"))
+        left = state.open_plan_steps(plan.read_text(encoding="utf-8", errors="replace"))
+        return (f"남은 단계: {', '.join(left)} — 끝내고 체크한다. 사용자가 만들지 말자고 한 단계면 계획서 `## 진행 로그` 에 "
+                f"`{state.EXCLUDED_STEP_LINE}` 를 단계마다 한 줄 적는다")
+    missing = [kind for kind in ready if kind in ("verify", "audit")]
+    if missing:
+        return (f"{'·'.join(missing)} 증거가 없다 — harness-done 「종료 전 확인」의 JSON 을 작업트리 안에 쓰고 등록한다: "
+                + " · ".join(f"`harness_stop.py {kind} --evidence <JSON> --root . --session {args.session}`" for kind in missing))
+    return f"검증과 감사 증거 또는 소유권 확인 필요 (상태: {phase})"
+
+
+def unreported_exclusions(root: Path, work: dict | None, not_done: str) -> list[str]:
+    """사용자가 뺀 단계 중 완료 노트 `못 한 것:` 에 이름이 없는 것."""
+    import harness_work_state as state
+
+    plan = state.resolve_repo_path(root, (work or {}).get("plan_path"))
+    if plan is None or not plan.is_file():
+        return []
+    dropped = state.excluded_steps(plan.read_text(encoding="utf-8", errors="replace"))
+    return [step for step in dropped if not re.search(re.escape(step) + r"(?![0-9A-Za-z])", not_done)]
+
+
+def _close(args):
+    import harness_stop as stop
+    work = ledger_append._find_work_for_task(stop.read(args.root / ".harness/work.json"), args.task_id)
+    session = None
+    if work and work.get("continuation"):
+        path = stop.folder(args.root) / work["continuation"]
+        session = stop.read(path)
+        # 접으라는 사용자 말은 어느 세션이든 들을 수 있다 — 소유·보류는 이어서 끝낼 때만 따진다.
+        problem = None if args.drop else continuation_problem(args, work, session)
+        if problem:
+            return fail(problem)
+    if not args.task_id.strip():
+        # 빈 값이면 엉뚱한 work 에 완료 요약이 붙는다(2026-12-05 example-site M219 실측).
+        return fail("--task-id 가 비어 있다 — 닫을 milestone id 를 준다(예: --task-id M219)")
     if args.drop:
         return close_dropped(args)
+
+    import site_completion
+    problem = site_completion.check(args.root.resolve(), args.task_id)
+    if problem:
+        return fail(problem)
 
     root = args.root.resolve()
     report_path = args.report if args.report.is_absolute() else root / args.report
@@ -399,27 +436,22 @@ def main(argv: list[str] | None = None) -> int:
     except OSError as error:
         return fail(f"보고서를 읽을 수 없음: {report_path} ({error})")
 
-    sections = split_sections(text)
-    errors = section_errors(sections)
-    if errors:
-        return fail("빈 보고서 거부 — " + "; ".join(errors))
-
-    evidence_body = sections["증거"]
-    surface_smoke = is_unfilled(extract_line(evidence_body, "실표면"))
-    repro = is_unfilled(extract_line(evidence_body, "재현"))
-    if not surface_smoke:
-        return fail("§3 증거에 `실표면:` 줄이 필요하다 — 실표면 스모크 결과 1줄 또는 'none — <이유>' (IMP-013)")
-    if not repro:
-        return fail("§3 증거에 `재현:` 줄이 필요하다 — 독립 재실행 커맨드/방법 1줄")
-    # 2026-09-22 ADR 0015 §6: 마감 감사 자리를 세우면서 `감사:` 를 `실표면:`·`재현:` 과 같은
-    # 강도로 올렸다. 감사가 안 돈 마감도 **왜 안 돌았는지**를 적어야 닫힌다 — 생략이 조용히
-    # 일어나는 것이 이 줄을 만든 이유다(`리뷰:` 는 현행 비강제 유지).
-    audit = is_unfilled(extract_line(evidence_body, "감사"))
-    if not audit:
+    sections = split_sections(text)  # 구 형식 노트의 `## N.` 절이 있으면 요약·위험 파생에만 쓴다 — 요구하지 않는다
+    evidence_body = text  # 판단 줄 검사는 노트 전체를 본다(세 줄 노트는 절 제목이 없다)
+    done = is_unfilled(extract_line(text, DONE_PREFIX))
+    not_done = is_unfilled(extract_line(text, NOT_DONE_PREFIX))
+    how = is_unfilled(extract_line(text, HOW_PREFIX))
+    missing = [f"`{name}:`" for name, value in ((DONE_PREFIX, done), (NOT_DONE_PREFIX, not_done), (HOW_PREFIX, how))
+               if not value]
+    if missing:
         return fail(
-            "§3 증거에 `감사:` 줄이 필요하다 — 마감 감사자 지적 n건과 처분, "
-            "또는 'none — <조건 미해당 사유>' (ADR 0015 §6)"
+            "완료 노트 거부 — " + "; ".join(f"{m} 줄이 필요하다" for m in missing) + "\n  " + NOTE_LINES_HELP
         )
+    unreported = unreported_exclusions(root, work, not_done)
+    if unreported:
+        return fail(f"완료 노트 `{NOT_DONE_PREFIX}:` 에 사용자가 뺀 단계가 없다: {', '.join(unreported)} — 단계 이름을 적는다")
+    surface_smoke = is_unfilled(extract_line(evidence_body, "실표면")) or "none — 실표면 줄 없음"
+    repro = is_unfilled(extract_line(evidence_body, "재현")) or how
     # 2026-09-21 사용자 결정(절차 다이어트): `수확:` 은 **선택**이다 — 후보 0건이 기본값인 줄을
     # 의무로 두면 `없음` 만 찍히는 의식이 된다. 있으면 형식대로 적고, 없으면 줄 자체를 생략한다.
     # 줄이 **있는데** 템플릿 표식 그대로면 판정을 안 한 것이라 여전히 거부한다.
@@ -439,10 +471,6 @@ def main(argv: list[str] | None = None) -> int:
     if durability:
         return fail(durability)
 
-    suite_error, suite_summary = suite_gate_check(root, evidence_body)
-    if suite_error:
-        return fail(suite_error)
-
     block_error = evidence_block_error(root, text)
     if block_error:
         return fail(block_error)
@@ -452,17 +480,15 @@ def main(argv: list[str] | None = None) -> int:
     verifier = args.verifier or f"report-verifier:{task_id}"
     rel_report = str(report_path.relative_to(root)) if report_path.is_relative_to(root) else str(report_path)
     changesets = sorted(set(re.findall(r"changesets/[0-9]{8}-[\w-]+", text))) or [rel_report]
-    tests = [ln.strip().lstrip("-*").strip() for ln in evidence_body.splitlines() if re.search(r"pytest|PASS|test|검증|smoke", ln, re.I)][:5]
-    if suite_summary:
-        tests.insert(0, suite_summary)
-    issues = sections["이슈와 해결"]
+    tests = [how]
+    issues = sections.get("이슈와 해결") or not_done
 
     ledger = root / ".harness" / "execution-ledger.jsonl"
     prior = ledger_append.load_records(ledger)
 
     ns = argparse.Namespace(
         task_id=task_id, worker=worker,
-        changed_files=changesets, tests=tests or [first_sentence(evidence_body)],
+        changed_files=changesets, tests=tests,
         evidence=[rel_report], cleanup=[extract_line(evidence_body, "정리") or "보고서 참조 — 별도 잔여 자원 없음"],
         risks=[first_sentence(issues) if issues.strip() not in {"없음", "없음."} else "none known"],
         verifier=verifier, verdict="confirmed", repro=repro, surface_smoke=surface_smoke,
@@ -482,7 +508,7 @@ def main(argv: list[str] | None = None) -> int:
         for rec in records:
             fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
 
-    summary = args.summary or first_sentence(sections["결과"])
+    summary = args.summary or first_sentence(sections.get("결과") or done)
     ledger_append.stage_completion_summary(ledger, task_id, summary)
     # work.json completed 전환 (harness-done — active_work_id 는 비우지 않는다: Stop 훅 완료 알림이 읽음)
     work_path = root / ".harness" / "work.json"
@@ -491,7 +517,9 @@ def main(argv: list[str] | None = None) -> int:
         work = ledger_append._find_work_for_task(state, task_id)
         if isinstance(work, dict):
             work["status"] = "completed"
-            work_path.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+            stop.save(work_path, state)
+            if session:
+                stop.close(root, path, session)
     except OSError:
         pass
 
@@ -589,10 +617,17 @@ def close_dropped(args: argparse.Namespace) -> int:
 
     work_note = "work 없음 — ledger 기록만"
     if isinstance(work, dict):
+        import harness_stop as stop
         work["status"] = "dropped"
         work["drop_reason"] = reason
-        work_path.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+        stop.save(work_path, state)
         work_note = f"work {task_id} dropped"
+        if work.get("continuation"):
+            path = stop.folder(root) / work["continuation"]
+            session = stop.read(path)
+            if session.get("work") == work.get("work_id"):  # 주인이 다음 계획에 들어갔으면 그 파일은 다음 것이다
+                stop.close(root, path, session, "cancel")
+                work_note += f" · 이어가기 기록 닫음(주인 {session['owner']})"
     print(f"report_close --drop: {rel_report} → task_dropped append ({milestone_id}) + {work_note}")
     return 0
 

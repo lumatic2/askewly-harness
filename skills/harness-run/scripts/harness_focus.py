@@ -7,7 +7,7 @@ cwd 와 다른 레포의 하네스를 한 세션이 운용하면 훅 표시·HAN
 
 파일: `<HOME>/.claude/state/harness-focus/<session>.json` — `{root, work_id, set_at}`.
   HOME 은 `HARNESS_USER_HOME` 이 있으면 그것(테스트 밀폐 — agent_model_guard 와 같은 관례).
-  세션 키는 `--session` → `CLAUDE_CODE_SESSION_ID` → `CODEX_SESSION_ID` 순. 값이 `<runtime>:<uuid>`(claude:·codex: …)면
+  세션 키는 `--session` → `CLAUDE_CODE_SESSION_ID` → `CODEX_SESSION_ID` → `CODEX_THREAD_ID` 순. 값이 `<runtime>:<uuid>`(claude:·codex: …)면
   접두어를 벗겨 bare uuid 를 키로 쓴다 — 훅 payload 의 `session_id` 가 bare 라서 같은 파일을 봐야 한다(h-e M33).
 레포 안 파일이 아닌 이유: cwd 레포를 더럽히지 않고 세션 간 누수가 없다(statusline-ctx 선례).
 
@@ -40,7 +40,9 @@ def user_home() -> Path:
 def session_key(explicit: str | None = None) -> str | None:
     # M33 step-2 (2026-09-05 실측): Codex 셸(PowerShell/네이티브 도구)은 CODEX_SESSION_ID 를 준다 —
     # 훅 payload session_id 와 같은 값. bash 도구 경로는 비므로 그때는 --session 으로 명시한다.
-    raw = explicit or os.environ.get("CLAUDE_CODE_SESSION_ID") or os.environ.get("CODEX_SESSION_ID") or ""
+    # 2026-12-23(M42, codex 0.179): 셸은 CODEX_THREAD_ID 도 같은 값으로 준다 — 한쪽만 있는 버전도 읽는다.
+    raw = (explicit or os.environ.get("CLAUDE_CODE_SESSION_ID") or os.environ.get("CODEX_SESSION_ID")
+           or os.environ.get("CODEX_THREAD_ID") or "")
     raw = raw.strip()
     if not raw:
         return None
@@ -104,7 +106,7 @@ def resolve_root(session: str | None, cwd: Path) -> Path:
 def cmd_set(args: argparse.Namespace) -> int:
     session = session_key(args.session)
     if session is None:
-        print("focus: FAIL — 세션 키 없음 (CLAUDE_CODE_SESSION_ID·CODEX_SESSION_ID 또는 --session)", file=sys.stderr)
+        print("focus: FAIL — 세션 키 없음 (CLAUDE_CODE_SESSION_ID·CODEX_SESSION_ID·CODEX_THREAD_ID 또는 --session)", file=sys.stderr)
         return 2
     root = Path(args.root)
     if not root.is_dir():

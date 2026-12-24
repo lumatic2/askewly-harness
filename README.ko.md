@@ -71,12 +71,12 @@ codex plugin add askewly@askewly
 
 스킬 다섯 개가 설치됩니다: `harness-plan` · `harness-run` · `harness-done` · `harness-bootstrap` · `session-end`. 부를 때는 `/askewly:harness-plan` 처럼 플러그인 이름을 앞에 붙입니다(Codex 는 `$askewly:harness-plan`). Claude Code 에서는 같은 이름의 다른 스킬이 없으면 `/harness-plan` 으로도 불립니다. 판별 변경 내용은 [CHANGELOG.md](./CHANGELOG.md) 에 있습니다.
 
-빈 폴더에서 부트스트랩 → 계획 → 실행 → 완료까지 실제로 돌려 본 환경은 Windows 11 의 Claude Code·Codex 와 macOS 의 Codex 입니다. macOS 의 Claude Code 는 설치까지만 확인했고, 전체 구동은 아직 돌려 보지 않았습니다.
+**0.2.0**에서 계획서는 각 단계의 검증 방법과 목표를 기록합니다. 실행이 끝나면 다시 돌린 검사와 직접 확인할 항목을 구분해 보여 줍니다.
 
-| 환경변수 | 기본값 | 용도 |
-|---|---|---|
-| `HARNESS_JOURNAL_DIR` | `~/harness-journal` | `session-end` 가 일지를 덧붙이는 위치 |
-| `AO_ROOT` | (미설정) | 선택: 번들 대신 외부 체크아웃의 부트스트랩 엔진을 사용 |
+Git, Bash와 Python 3이 필요합니다. 선택 기능인 프로세스 추적에는 `psutil`을 사용합니다. macOS에서 Claude Code와 Codex 각각에 플러그인을 설치하고 번들 스크립트를 확인했습니다.
+
+신뢰하는 저장소에서만 검증 명령을 실행하세요. `session-end`는 인계 내용을 `HANDOFF.md`에 기록하고 로컬에 커밋합니다. 날짜가 지난 항목에 명령이 있어도 기본으로 실행하지 않습니다. 대상 명령과 스크립트를 모두 검토하고 승인한 뒤에만 `handoff_merge.py --run-waits`를 사용하세요.
+
 
 <a id="quickstart"></a>
 
@@ -86,8 +86,8 @@ codex plugin add askewly@askewly
 /askewly:harness-bootstrap   # 레포당 1회: CLAUDE.md·ROADMAP.md·docs/adr·changesets 를 깝니다
 /askewly:harness-plan        # 결정을 소진하고 step 으로 분해해 승인 1회를 받습니다
 /askewly:harness-run         # 승인된 계획을 되묻지 않고 실행합니다
-/askewly:harness-done        # 완료 조건을 재실행해 판정하고 보고서와 상태를 남깁니다
-/askewly:session-end         # 세션 마감: 핸드오프 파일 + 일지 append
+/askewly:harness-done        # 검증 결과와 빠진 항목을 확인하고 보고서와 상태를 남깁니다
+/askewly:session-end         # 인계할 일을 HANDOFF.md에 병합하고 로컬에 커밋합니다
 ```
 
 `harness-bootstrap` 은 빈 구조만 깝니다. 작업 규칙은 세 스킬 본문에 삽니다. non-trivial 작업은 `/askewly:harness-plan` 으로 시작하고, 승인 1회로 끝나며, `/askewly:harness-run` 이 승인된 계획 전체를 재확인 없이 실행합니다.
@@ -120,7 +120,7 @@ codex plugin add askewly@askewly
 |---|---|---|
 | `harness-plan` | 작업이 암시하는 결정을 미리 확정하고 실행 기준을 세웁니다 | 승인된 계획서와 영수증 |
 | `harness-run` | 승인된 계획을 실행하되 요구 동작을 다시 정의하지 않습니다. 기준이 충돌하면 사용자에게 돌아옵니다 | 검증된 변경 |
-| `harness-done` | 완료 조건을 다시 실행해 판정하고 다음 작업으로 넘길 상태를 남깁니다 | 완료 보고서와 갱신된 저장소 상태 |
+| `harness-done` | 단계별 증거와 완료 조건을 대조하고 빠진 검사를 확인합니다 | 완료 보고서와 갱신된 저장소 상태 |
 
 <a id="failure-model"></a>
 
@@ -171,7 +171,7 @@ codex plugin add askewly@askewly
 ```mermaid
 flowchart LR
     P["harness-plan"] -->|"승인 영수증"| R["harness-run"]
-    R -->|"완료 조건 재실행"| D["harness-done"]
+    R -->|"검증 결과 대조"| D["harness-done"]
     D --> H["session-end (핸드오프)"]
     H -. "다음 세션의 진입 상태" .-> P
     R -->|"막힘"| L["에스컬레이션 사다리"]
@@ -251,7 +251,7 @@ flowchart LR
 
 완료는 자신감에 대한 주장이 아니라 증거에 대한 주장입니다.
 
-`harness-done`은 계획서가 정한 완료 조건을 다시 실행해서 판정합니다. 충족한 것으로 보인다는 판단은 판정이 아닙니다. 완료 보고서는 두 가지를 요구합니다. 어느 표면에서 확인했는지, 그리고 다른 사람이 그대로 입력해 같은 결과를 볼 커맨드가 무엇인지입니다.
+마지막 단계에서 `harness-run`은 `reverify_steps.py`로 계획서의 실행 가능한 검증 명령을 다시 돌립니다. `harness-done`은 그 결과를 완료 조건과 대조합니다. 건너뛴 항목은 별도 증거를 확인해야 합니다. 완료 보고서에 무엇을 어디서 확인했고 어떤 명령으로 재현할 수 있는지 적습니다.
 
 도구가 반환한 성공을 결과의 증거로 쓰지 않습니다. 명령이 성공을 반환하는 사건과 의도한 일이 일어나는 사건은 다릅니다. 성공 응답을 받아도 대상이 비어 있었거나 다른 대상에 적용되었을 수 있으므로, 변경의 유무는 별도 수단으로 판정합니다.
 
@@ -382,9 +382,9 @@ askewly-harness/
     ├── harness-plan/            # 계획: 결정 소진, 리프 루브릭, 계획서, 승인 게이트
     ├── harness-run/             # 실행: 승인 영수증, 무중단 규칙, 에스컬레이션 사다리
     │   └── scripts/             # 게이트 기계장치: approve/validate/report/ledger + 테스트
-    ├── harness-done/            # 완료: 조건 재실행, 보고서, 로드맵 갱신
+    ├── harness-done/            # 완료: 증거 대조, 보고서, 로드맵 갱신
     ├── harness-bootstrap/       # 레포 부팅: 번들 init 엔진 + 템플릿
-    └── session-end/             # 세션 마감: 핸드오프 커밋 + 일지 append
+    └── session-end/             # 인계 기록과 로컬 커밋
 ```
 
 `skills/` 는 생성물입니다. `sync.py` 가 비공개 원본 저장소의 특정 커밋에서 파일을 떠 오고(커밋 안 된 원본은 거부), 개인 배선(기기명, 개인 경로, 개인 알림 채널)을 걷어내는 디커플링 규칙을 적용한 뒤, 잔류 검사가 0건이어야만 기록합니다. `skills/MANIFEST.md` 에 채취 커밋과 파일별 sha256 이 남습니다. 재채취에는 비공개 저장소가 필요하므로 `sync.py` 는 작성자 기기에서만 돌아갑니다. 여러분이 설치하는 것은 검사를 통과한 스냅샷입니다.

@@ -71,12 +71,12 @@ Update: `codex plugin marketplace upgrade askewly`
 
 Five skills are installed: `harness-plan`, `harness-run`, `harness-done`, `harness-bootstrap`, `session-end`. They are called with the plugin name in front, as in `/askewly:harness-plan` (Codex: `$askewly:harness-plan`). In Claude Code the short form `/harness-plan` also works when no other skill has the same name. Releases are listed in [CHANGELOG.md](./CHANGELOG.md).
 
-Exercised end to end (bootstrap → plan → run → done in an empty folder) on Windows 11 with Claude Code and Codex, and on macOS with Codex. On macOS with Claude Code the install is verified; the full run has not been exercised yet.
+**0.2.0** connects a milestone to a project goal. At the end of a run, the harness separates checks it reran from those that still need evidence.
 
-| Environment variable | Default | Purpose |
-|---|---|---|
-| `HARNESS_JOURNAL_DIR` | `~/harness-journal` | where `session-end` appends the daily journal |
-| `AO_ROOT` | (unset) | opt-in: use an external checkout of the bootstrap engine instead of the bundled one |
+Use Git, Bash and Python 3. Optional process tracking uses `psutil`. We installed the plugin in both Claude Code and Codex on macOS and checked the bundled scripts.
+
+Run verification commands only in a trusted checkout. `session-end` merges tasks into `HANDOFF.md` and commits locally. Commands in due reminders stay on hold by default. Use `handoff_merge.py --run-waits` only after reviewing and approving all due commands and their scripts.
+
 
 <a id="quickstart"></a>
 
@@ -86,8 +86,8 @@ Exercised end to end (bootstrap → plan → run → done in an empty folder) on
 /askewly:harness-bootstrap   # once per repository: lays CLAUDE.md, ROADMAP.md, docs/adr, changesets
 /askewly:harness-plan        # settle decisions, decompose into steps, get one approval
 /askewly:harness-run         # execute the approved plan without re-asking
-/askewly:harness-done        # re-run the completion criteria, write the report, update state
-/askewly:session-end         # close the session: handoff file + journal append
+/askewly:harness-done        # check evidence against the plan and record the result
+/askewly:session-end         # merge tasks into HANDOFF.md and commit locally
 ```
 
 `harness-bootstrap` installs nothing but empty structure; the working rules live in the three skill bodies. Start any non-trivial work with `/askewly:harness-plan`; it ends with a single approval, and `/askewly:harness-run` executes the whole approved plan without stopping to re-confirm.
@@ -120,7 +120,7 @@ Three entry points make up the operating model, and the user invokes all of them
 |---|---|---|
 | `harness-plan` | settles the decisions the task implies and establishes the execution standard | an approved plan and a receipt |
 | `harness-run` | executes the approved plan without redefining required behavior. Returns to the user when standards conflict | verified changes |
-| `harness-done` | re-runs the completion criteria to adjudicate, and leaves the state the next task inherits | a completion report and updated repository state |
+| `harness-done` | checks the evidence against the completion criteria and flags missing checks | a completion report and updated repository state |
 
 <a id="failure-model"></a>
 
@@ -171,7 +171,7 @@ Check first whether the output is a record only. If not, then separate risky fro
 ```mermaid
 flowchart LR
     P["harness-plan"] -->|"approval receipt"| R["harness-run"]
-    R -->|"criteria re-run"| D["harness-done"]
+    R -->|"check evidence"| D["harness-done"]
     D --> H["session-end (handoff)"]
     H -. "entry state for the next session" .-> P
     R -->|"blocked"| L["escalation ladder"]
@@ -251,7 +251,7 @@ Final integration authority stays with the user. Permission to implement is not 
 
 Completion is a claim about evidence, not a claim about confidence.
 
-`harness-done` adjudicates by re-running the completion criteria the plan set. Judging that the criteria appear satisfied is not adjudication. The completion report requires two things: which surface it was confirmed on, and the command another person can type to see the same result.
+At the last step, `harness-run` uses `reverify_steps.py` to rerun eligible checks from the approved plan. `harness-done` compares the results with the completion criteria. Skipped checks need separate evidence. The report records where each result was observed and the command another person can use to reproduce it.
 
 A success return from a tool is not used as evidence of a result. A command returning success and the intended thing happening are different events. A success response can arrive when the target was empty or when a different target was affected, so whether a change occurred is determined by separate means.
 
@@ -382,9 +382,9 @@ askewly-harness/
     ├── harness-plan/            # planning: decision exhaustion, leaf rubric, plan doc, approval gate
     ├── harness-run/             # execution: approval receipt, no-stop rule, escalation ladder
     │   └── scripts/             # the gate machinery: approve/validate/report/ledger + their tests
-    ├── harness-done/            # completion: criteria re-run, report, roadmap update
+    ├── harness-done/            # completion: evidence review, report, roadmap update
     ├── harness-bootstrap/       # per-repo bootstrap: bundled init engine + templates
-    └── session-end/             # session close: handoff commit + journal append
+    └── session-end/             # handoff and local commit
 ```
 
 `skills/` is a generated snapshot. `sync.py` takes the files from the private source repositories at a pinned commit (refusing dirty sources), applies the decoupling rules that strip personal wiring (machine names, private paths, personal notification relays), and then runs a leak check that must come back empty before anything is written. `skills/MANIFEST.md` records the source commit and a sha256 for every shipped file. Re-taking the snapshot requires the private repositories, so `sync.py` only runs on the author's machine; what you install is the checked snapshot.

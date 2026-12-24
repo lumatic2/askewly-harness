@@ -559,3 +559,214 @@ def test_fanout_and_fanned_from_are_exclusive(tmp_path: Path) -> None:
             changeset_path=bchange, session_id="s1", validator=main / "validator.py",
             approved_at="2026-11-18", fanned_from="M5-fan", fanout=["x", "y"],
         )
+
+
+# 마찰 122: 기록 로컬 전용 레포는 승인 커밋이 없으므로 영수증에 표시하고 그 사실을 알린다.
+def test_local_records_marker_is_recorded_and_announced(tmp_path: Path, capsys) -> None:
+    plan, changeset, validator = fixture(tmp_path)
+    kw = dict(root=tmp_path, plan=plan, milestone_id="M1", changeset_path=changeset,
+              session_id="s1", validator=validator, approved_at="2026-11-22")
+    assert "local_records" not in approve(work_id="W1", **kw)["approval"]
+    assert "기록 로컬 전용" not in capsys.readouterr().out
+    (tmp_path / ".harness" / "local-records").write_text("", encoding="utf-8")
+    assert approve(work_id="W2", **kw)["approval"]["local_records"] is True
+    assert "승인 커밋·push 를 하지 않는다" in capsys.readouterr().out
+
+
+# M33 step-7: 승인 뒤 더한 갈래도 메인 영수증의 갈래 목록에 들어가 자기 승인이 통과한다.
+def test_added_branch_self_approval_passes(tmp_path: Path) -> None:
+    from approve_harness_plan import add_fanout
+
+    main, _branch, _bplan, _bchange = _fanout_setup(tmp_path)
+    gamma = tmp_path / "wt-gamma"
+    write(gamma / ".harness" / "fanout" / "branch.json", json.dumps({
+        "main_work_id": "M5-fan", "main_root": str(main), "milestone_id": "M5",
+        "branch_id": "gamma", "title": "g", "dod": "d", "owns": ["src/g.py"], "base_branch": "master",
+    }, ensure_ascii=False))
+    _edit_json(main / ".harness" / "fanout" / "M5-fan.json", lambda d: d["branches"].append(
+        {"id": "gamma", "branch": "m5-gamma", "worktree_path": str(gamma), "state": "running"}))
+    gplan = gamma / "plans" / "branch.md"
+    write(gplan, CHAINED_PLAN)
+    gchange = gamma / "changesets" / "c" / "README.md"
+    write(gchange, "# c\n")
+    kw = dict(root=gamma, plan=gplan, work_id="M5-gamma", milestone_id="M5", changeset_path=gchange,
+              session_id="s1", validator=main / "validator.py", approved_at="2026-11-22",
+              fanned_from="M5-fan")
+    with pytest.raises(ValueError, match="갈래 목록"):
+        approve(**kw)  # 더하기 전에는 목록 밖 갈래
+
+    added = add_fanout(root=main, work_id="M5-fan", branch_id="gamma")
+
+    assert added["approval"]["fanout"] == ["alpha", "beta", "gamma"]
+    state = json.loads((main / ".harness" / "work.json").read_text(encoding="utf-8"))
+    assert state["works"]["M5-fan"]["approval"]["fanout"] == ["alpha", "beta", "gamma"]
+    work = approve(**kw)
+    assert work["approval"]["approved_by"] == "fanout:M5-fan"
+    with pytest.raises(ValueError, match="이미"):
+        add_fanout(root=main, work_id="M5-fan", branch_id="gamma")
+
+def test_site_approval_cannot_skip_preflight(tmp_path):
+    plan, changeset, validator = fixture(tmp_path)
+    write(tmp_path / "methodology/site-recreation.md", "guide")
+    write(tmp_path / ".harness/fanout/branch.json", json.dumps(
+        dict(title="신규 고품질 사이트 채집", dod="자산으로 구현해 원본과 대조한다")))
+    with pytest.raises(ValueError, match="methodology/site-recreation"):
+        approve(root=tmp_path, plan=plan, work_id="W1", milestone_id="M1", changeset_path=changeset,
+                session_id="s1", validator=validator, approved_at="2026-12-14", fanned_from="M1")
+    assert not (tmp_path / ".harness/work.json").exists()
+
+
+def test_reapproval_of_a_bound_work_says_what_to_do(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """이어가기 기록이 붙은 work 의 재승인 거절이 이유와 다음 행동을 말한다 (2026-12-21 example-site m226-sites)."""
+    import harness_stop
+
+    first, second = "01a2836c-80ab-7bc1-9de6-2f479def8225", "b205b1b9-33dc-4970-8e98-d38dbf2bc8a5"
+    plan, changeset, validator = fixture(tmp_path)
+
+    def again() -> dict:
+        return approve(root=tmp_path, plan=plan, work_id="W1", milestone_id="M1", changeset_path=changeset,
+                       session_id="s1", validator=validator, approved_at="2026-12-22")
+
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", first)
+    harness_stop.run(tmp_path, f"claude:{first}", "enter")
+    assert again()["continuation"]
+    write(plan, plan.read_text(encoding="utf-8") + "- [ ] **step-3 — three**\n")
+    with pytest.raises(ValueError, match="제외 step-N.*--reapproved"):
+        again()
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", second)
+    with pytest.raises(ValueError, match=f"claude:{first}.*resume --root . --work-id W1"):
+        again()
+
+
+SAID = "완료 조건을 시연까지로 바꾸자"
+
+
+def _bound(root: Path, monkeypatch: pytest.MonkeyPatch, **given):
+    """이어가기 기록이 붙은 승인 하나와, 같은 명령을 다시 부르는 함수."""
+    import harness_stop
+
+    plan, changeset, validator = fixture(root)
+    session = "01a2836c-80ab-7bc1-9de6-2f479def8225"
+
+    def again(**more) -> dict:
+        return approve(**{**dict(root=root, plan=plan, work_id="W1", milestone_id="M1", changeset_path=changeset,
+                                 session_id="s1", validator=validator, approved_at="2026-12-22"), **more})
+
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", session)
+    harness_stop.run(root, f"claude:{session}", "enter")
+    assert again(approved_at="2026-12-20", **given)["continuation"]
+    return plan, validator, again
+
+
+def _works(root: Path) -> dict:
+    return json.loads((root / ".harness" / "work.json").read_text(encoding="utf-8"))["works"]
+
+
+def test_user_reapproves_a_changed_plan_under_the_same_work_id(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """봉인과 단계 명단만 새 계획서로 바뀌고 승인 계보(누가·언제·연쇄)와 진행은 남는다 (2026-12-22 사용자 「7도 하자」)."""
+    import harness_stop
+    from harness_work_state import approval_errors
+
+    plan, _, again = _bound(tmp_path, monkeypatch, chain=["M2", "M3"])
+    before = _works(tmp_path)["W1"]["approval"]
+    write(plan, plan.read_text(encoding="utf-8").replace("- [ ] **step-1", "- [x] **step-1") + "- [ ] **step-3 — three**\n")
+    assert approval_errors(_works(tmp_path)["W1"], plan)
+
+    again(reapproved=SAID)
+    work = _works(tmp_path)["W1"]
+    assert list(_works(tmp_path)) == ["W1"] and not approval_errors(work, plan)
+    assert [step["id"] for step in work["steps"]] == ["step-1", "step-2", "step-3"]
+    assert (work["approval"]["approved_by"], work["approval"]["approved_at"], work["approval"]["chain"]) == (
+        "user", "2026-12-20", ["M2", "M3"])
+    assert work["approval"]["reapproved"] == [
+        {"at": "2026-12-22", "words": SAID, "from": before["plan_sha256"]}]
+    record = harness_stop.read(harness_stop.folder(tmp_path) / work["continuation"])
+    assert record["receipt"] == work["approval"]["plan_sha256"] and record["generation"] == work["generation"]
+    assert harness_stop.run(tmp_path, record["owner"], "inspect")["phase"] == "RUN"
+    assert again() == work  # 이미 적힌 승인은 다시 불러도 그대로다
+
+
+def test_reapproval_in_another_session_takes_the_work_over(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    plan, _, again = _bound(tmp_path, monkeypatch)
+    write(plan, plan.read_text(encoding="utf-8") + "- [ ] **step-3 — three**\n")
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "b205b1b9-33dc-4970-8e98-d38dbf2bc8a5")
+    again(reapproved=SAID)
+    work = _works(tmp_path)["W1"]
+    assert work["owner_session_uuid"] == "claude:b205b1b9-33dc-4970-8e98-d38dbf2bc8a5"
+    assert work["owner_session_uuid"] in work["session_ids"]
+
+
+@pytest.mark.parametrize("case, more, message", [
+    ("no-words", {"reapproved": " "}, "사용자가 한 말"),
+    ("other-milestone", {"reapproved": SAID, "milestone_id": "M9"}, "M1"),
+    ("closed", {"reapproved": SAID}, "completed"),
+    ("bad-plan", {"reapproved": SAID}, "validator failed"),
+    ("branch-list", {"reapproved": SAID}, "갈래 목록"),
+])
+def test_reapproval_refusals_change_nothing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case, more, message) -> None:
+    given = {"fanout": ["alpha"]} if case == "branch-list" else {}
+    plan, validator, again = _bound(tmp_path, monkeypatch, **given)
+    path = tmp_path / ".harness" / "work.json"
+    if case == "closed":
+        state = json.loads(path.read_text(encoding="utf-8"))
+        state["works"]["W1"]["status"] = "completed"
+        write(path, json.dumps(state, ensure_ascii=False))
+    if case == "bad-plan":
+        write(validator, "raise SystemExit(1)\n")
+    extra = "\n## 갈래 목록\n- beta · 제목 · 완료 기준: 뜬다 · 소유: src/b\n" if case == "branch-list" else ""
+    write(plan, plan.read_text(encoding="utf-8") + "- [ ] **step-3 — three**\n" + extra)
+    before = path.read_bytes()
+    with pytest.raises(ValueError, match=message):
+        again(**more)
+    assert path.read_bytes() == before
+
+
+def test_reapproval_needs_a_first_approval(tmp_path: Path) -> None:
+    plan, changeset, validator = fixture(tmp_path)
+    with pytest.raises(ValueError, match="처음 승인"):
+        approve(root=tmp_path, plan=plan, work_id="W1", milestone_id="M1", changeset_path=changeset,
+                session_id="s1", validator=validator, approved_at="2026-12-22", reapproved=SAID)
+
+
+# M42 (2026-12-23): 세션 번호와 변경 기록 경로를 손으로 넣지 않는다.
+def _run_cli(monkeypatch, tmp_path: Path, env: dict[str, str], *extra: str) -> int:
+    import approve_harness_plan as mod
+
+    plan, _changeset, validator = fixture(tmp_path)
+    for name in ("CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID", "CODEX_SESSION_ID"):
+        monkeypatch.delenv(name, raising=False)
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setattr("sys.argv", ["approve_harness_plan.py", str(plan), "--root", str(tmp_path), "--work-id", "W1",
+                                     "--milestone-id", "M1", "--validator", str(validator), *extra])
+    return mod.main()
+
+
+@pytest.mark.parametrize("env, token", [
+    ({"CLAUDE_CODE_SESSION_ID": "c-1"}, "claude:c-1"),
+    ({"CODEX_THREAD_ID": "x-1"}, "codex:x-1"),
+    ({"CODEX_SESSION_ID": "x-2"}, "codex:x-2"),
+    ({"CODEX_SESSION_ID": "x-2", "CODEX_THREAD_ID": "x-1"}, "codex:x-2"),  # 초점 파일과 같은 순서
+    ({"CLAUDE_CODE_SESSION_ID": "c-1", "CODEX_THREAD_ID": "x-1"}, "claude:c-1"),
+])
+def test_session_token_comes_from_environment(monkeypatch, tmp_path: Path, env, token) -> None:
+    assert _run_cli(monkeypatch, tmp_path, env) == 0
+    work = json.loads((tmp_path / ".harness" / "work.json").read_text(encoding="utf-8"))["works"]["W1"]
+    assert work["session_ids"] == [token]
+    assert "changeset_path" not in work
+
+
+def test_missing_session_token_is_refused(monkeypatch, tmp_path: Path, capsys) -> None:
+    with pytest.raises(SystemExit) as exc:
+        _run_cli(monkeypatch, tmp_path, {})
+    assert exc.value.code == 2
+    assert "세션 번호" in capsys.readouterr().err
+    assert not (tmp_path / ".harness" / "work.json").exists()
+
+
+def test_given_session_and_changeset_still_win(monkeypatch, tmp_path: Path) -> None:
+    assert _run_cli(monkeypatch, tmp_path, {"CODEX_THREAD_ID": "x-1"}, "--session-id", "codex:given",
+                    "--changeset-path", str(tmp_path / "changesets" / "c")) == 0
+    work = json.loads((tmp_path / ".harness" / "work.json").read_text(encoding="utf-8"))["works"]["W1"]
+    assert work["session_ids"] == ["codex:given"]
+    assert work["changeset_path"] == "changesets/c"

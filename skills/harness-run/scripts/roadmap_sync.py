@@ -15,6 +15,7 @@ import argparse
 import datetime as dt
 import json
 import re
+import subprocess
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -658,6 +659,24 @@ def _cross_repo_resolves(pointer: str, projects_root: Path | None = None) -> boo
     return pointer.startswith("projects/") and (root.parent / pointer).is_file()
 
 
+_BRANCH_MARK_RE = re.compile(r"(?:브랜치|branch)\s*`([^`\s]+)`", re.I)
+
+
+def _on_named_branch(root: Path, line: str, pointer: str) -> bool:
+    """같은 줄에 백틱 브랜치 이름이 있고 그 브랜치(로컬 또는 origin/)에 파일이 실재하면 True.
+    git 이 없거나 브랜치·파일이 없으면 False (= 끊긴 포인터로 둔다)."""
+    for m in _BRANCH_MARK_RE.finditer(line):
+        for ref in (m.group(1), f"origin/{m.group(1)}"):
+            try:
+                out = subprocess.run(["git", "-C", str(root), "cat-file", "-e", f"{ref}:{pointer}"],
+                                     capture_output=True, timeout=30)
+            except (OSError, subprocess.SubprocessError):
+                return False
+            if out.returncode == 0:
+                return True
+    return False
+
+
 def _dangling_matches(
     roadmap: Path, lines: list[str], projects_root: Path | None = None
 ):
@@ -680,6 +699,8 @@ def _dangling_matches(
             line_start = text.rfind("\n", 0, start) + 1
             line_end = text.find("\n", start)
             line = text[line_start: line_end if line_end != -1 else len(text)]
+            if _on_named_branch(root, line, pointer):
+                continue  # 다른 브랜치에 실재 = 끊긴 게 아님
             if _POINTER_FIELD_RE.match(line):
                 pass  # 사용 표면 — append-only 절 안에서도 필드가 우선
             elif any(a <= start and end <= b for a, b in append_spans):

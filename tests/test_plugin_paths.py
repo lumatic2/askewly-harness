@@ -134,3 +134,59 @@ def test_repo_gitignore_is_root_anchored():
     lines = [l.strip() for l in (ROOT / ".gitignore").read_text(encoding="utf-8").splitlines()]
     for name in ("plans/", "changesets/", "archive/", "tmp/", "research/"):
         assert f"/{name}" in lines and name not in lines, name
+
+
+def test_skill_references_exist_in_package():
+    assert {p.parent.name for p in SKILLS.glob("*/SKILL.md")} == set(SKILL_NAMES)
+    for path in SKILLS.glob("*/SKILL.md"):
+        body = path.read_text(encoding="utf-8")
+        for rel in re.findall(r"(?:references|templates)/[\w.-]+\.md", body):
+            assert (path.parent / rel).is_file(), (path, rel)
+
+
+def test_bundled_validator_without_standalone_install(tmp_path):
+    scripts = SKILLS / "harness-run" / "scripts"
+    code = """
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import approve_harness_plan, harness_work_state, validate_plan_gate
+expected = Path(sys.argv[1]) / "validate_plan_gate.py"
+assert approve_harness_plan.default_validator() == expected
+assert Path(harness_work_state._load_plan_gate().__file__) == expected
+assert validate_plan_gate._resolve_verify_token(
+    "$HARNESS_SCRIPTS/validate_plan_gate.py", Path.cwd(), Path.cwd()
+) == expected
+"""
+    subprocess.run([sys.executable, "-I", "-c", code, str(scripts)], cwd=tmp_path, check=True)
+
+
+def test_snapshot_matches_manifest():
+    manifest = (SKILLS / "MANIFEST.md").read_text(encoding="utf-8")
+    expected = dict(re.findall(r"^\| `([^`]+)` \| `([a-f0-9]{16})` \|$", manifest, re.M))
+    shipped = {
+        p.relative_to(SKILLS).as_posix(): sync.sha256(p.read_bytes())[:16]
+        for p in SKILLS.rglob("*")
+        if p.is_file() and p.suffix in sync.TEXT_SUFFIXES and p != SKILLS / "MANIFEST.md"
+    }
+    assert shipped == expected
+
+
+def test_root_resolution_in_strict_shell(tmp_path):
+    import os
+
+    home = tmp_path / "plugin home"
+    cache = home / "plugins/cache/askewly/askewly"
+    for version in ("0.2.9", "0.2.10"):
+        (cache / version / "skills").mkdir(parents=True)
+    env = dict(os.environ, CODEX_HOME=home.as_posix())
+    env.pop("CLAUDE_PLUGIN_ROOT", None)
+    for expected in (cache / "0.2.10", home / "claude"):
+        if expected.name == "claude":
+            (expected / "skills").mkdir(parents=True)
+            env["CLAUDE_PLUGIN_ROOT"] = expected.as_posix()
+        result = subprocess.run(
+            ["bash", "-euc", sync.PLUGIN_ROOT_LINE + '\n' + 'printf "%s" "$ASKEWLY_ROOT"'],
+            env=env, check=True, capture_output=True, text=True,
+        )
+        assert Path(result.stdout).resolve() == expected.resolve()

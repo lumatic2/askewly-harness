@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -224,7 +225,7 @@ assert validate(GOOD.replace("Status: approved 2026-07-11", "Status: **completed
 
 print("plan gate 승인 판정 4건 PASS")
 
-# ── Status 실패 지목 분리 (2026-08-01 tax-agent 마찰 #2) ─────────────────────
+# ── Status 실패 지목 분리 (2026-08-01 example-project 마찰 #2) ─────────────────────
 # 불릿으로 쓴 `- Status: approved` 는 ^Status: 에 안 걸린다 — 이때 "approved 아님" 이
 # 아니라 "Status: 줄을 못 찾았다(줄 맨 앞)" 로 지목해야 한다.
 _bullet = validate(GOOD.replace("Status: approved 2026-07-11", "- Status: approved 2026-07-11"))
@@ -677,7 +678,10 @@ assert not any(
     for item in validate(_PLAN_BAD_VERIFY, pre_approval=True)  # plan_path 없음 → 꺼짐
 )
 # 9) 레포 루트는 계획서에서 `.git` 을 찾아 올라가 잡는다
-assert plan_repo_root(Path(__file__)) == Path(__file__).resolve().parents[3]
+with tempfile.TemporaryDirectory() as checkout:
+    repo = Path(checkout).resolve()
+    (repo / ".git").mkdir()
+    assert plan_repo_root(repo / "plans" / "sample.md") == repo
 
 print("plan gate M34 Verify 실재 검사 9건 PASS")
 
@@ -869,3 +873,251 @@ def test_fanout_row_grammar_fails():
     # 같은 갈래 id 두 번
     errs = validate(_fan_plan(_FAN_TWO.replace("- close ·", "- gate ·")))
     assert any("갈래 id 중복" in e and "gate" in e for e in errs), errs
+
+
+# ── M33 step-12: `## 갈래 전 main 선행` 절 — main 이 갈래를 열기 전에 실행하는 leaf ──
+_PRE_LANE = (
+    "## 갈래 전 main 선행\n"
+    "- [ ] **step-10 — 공용 기반 먼저**\n"
+    "  - Artifact: 공용 설정 파일이 갈래 전에 main 에 커밋된다\n"
+    "  - Risk: 기계적 (순수 추가)\n"
+    "  - Files: scripts/common.py\n"
+    "  - Dependencies: step-2\n"
+    "  - Verify: pytest scripts/test_common.py\n"
+    "  - Failure probe: 빈 입력이면 ERROR\n"
+    "  - Commit: one changeset\n"
+)
+
+
+def test_pre_lane_main_section_accepted():
+    plan = _fan_plan(_FAN_TWO + _PRE_LANE)
+    assert validate(plan) == [], validate(plan)
+    # 게이트가 이 절의 leaf 를 실제로 main 실행 leaf 로 읽는다
+    assert _vpg.pre_lane_leaf_ids(plan) == ["step-10"]
+    assert _vpg.pre_lane_leaf_ids(_fan_plan(_FAN_TWO)) == []
+
+
+def test_pre_lane_leaf_fields_checked():
+    no_verify = _PRE_LANE.replace("  - Verify: pytest scripts/test_common.py\n", "")
+    errs = validate(_fan_plan(_FAN_TWO + no_verify))
+    assert any("Verify" in e and "공용 기반 먼저" in e for e in errs), errs
+    no_risk = _PRE_LANE.replace("  - Risk: 기계적 (순수 추가)\n", "")
+    errs = validate(_fan_plan(_FAN_TWO + no_risk))
+    assert any("Risk" in e for e in errs), errs
+
+
+def test_pre_lane_section_without_fanout_list_fails():
+    errs = validate(_fan_plan(_PRE_LANE))
+    assert any("갈래 전 main 선행" in e and "갈래 목록" in e for e in errs), errs
+
+
+
+# ── M36 step-4: 「움직이는 축」 줄 (생성일 2026-11-23 이후 계획서만) ──────────────
+def _axis_plan(created: str, axis_line: str = "") -> str:
+    text = GOOD.replace("# Plan\n", f"# Plan\n> 생성: {created}\n")
+    text = text.replace("## Step Tree", "- 되돌리기 어려운 동작: 없음\n## Step Tree")
+    ms = "## milestone\n- **milestone**: M1\n" + (axis_line + "\n" if axis_line else "")
+    return text.replace("## Step Tree", ms + "## Step Tree")
+
+
+def test_moving_axis_line_required_for_new_plans():
+    # 생성일 2026-11-23: 줄이 없으면 FAIL
+    errs = validate(_axis_plan("2026-11-23"))
+    assert any("움직이는 축" in e for e in errs), errs
+    # 값이 비면 FAIL
+    assert any("움직이는 축" in e for e in validate(_axis_plan("2026-11-23", "- **움직이는 축**:")))
+    # 축 이름이 있으면 PASS (굵게·평문·쉼표 나열)
+    assert validate(_axis_plan("2026-11-23", "- **움직이는 축**: 재작업률")) == []
+    assert validate(_axis_plan("2026-11-23", "- **움직이는 축**: 재작업률, 되풀이 교정 횟수")) == []
+    # 굵은 꼴·콜론이 아닌 글머리표는 선언이 아니다 (M36 마감 감사)
+    assert any("움직이는 축" in e for e in validate(_axis_plan("2026-11-23", "- 움직이는 축 개수 → 2~4개")))
+    # milestone 절 밖에만 있으면 FAIL
+    outside = _axis_plan("2026-11-23").replace("## Step Tree", "## Step Tree\n- **움직이는 축**: 재작업률", 1)
+    assert any("움직이는 축" in e for e in validate(outside)), "outside milestone"
+    # `없음 — 사유` 는 PASS
+    assert validate(_axis_plan("2026-11-23", "- **움직이는 축**: 없음 — 기반 정비라 어느 축도 직접 안 움직인다")) == []
+    # `없음` 만 있거나 사유가 비면 FAIL
+    for bare in ("없음", "없음 —", "없음 - ", "없음:"):
+        errs = validate(_axis_plan("2026-11-23", f"- **움직이는 축**: {bare}"))
+        assert any("움직이는 축" in e and "사유" in e for e in errs), (bare, errs)
+    # 생성일 2026-11-22 계획서는 줄이 없어도 PASS (소급 없음)
+    assert validate(_axis_plan("2026-11-22")) == []
+    # 생성일을 못 읽으면 면제
+    assert validate(GOOD) == []
+    # 코드 펜스 안의 예시 줄은 선언이 아니다
+    fenced = _axis_plan("2026-11-23").replace("## Step Tree", "```\n- **움직이는 축**: 재작업률\n```\n## Step Tree")
+    assert any("움직이는 축" in e for e in validate(fenced))
+
+
+def test_plan_template_axis_line_matches_gate():
+    template = (Path(__file__).resolve().parents[2] / "harness-plan" / "templates" / "PLAN_TEMPLATE.md").read_text(encoding="utf-8")
+    assert "- **움직이는 축**: <축 이름 | 없음 — 사유>" in template
+    # 템플릿 줄의 값을 채우면(축 이름 / 없음 — 사유) 게이트가 받는 꼴이다
+    line = "- **움직이는 축**: <축 이름 | 없음 — 사유>"
+    assert validate(_axis_plan("2026-11-23", line.replace("<축 이름 | 없음 — 사유>", "재작업률"))) == []
+    assert validate(_axis_plan("2026-11-23", line.replace("<축 이름 | 없음 — 사유>", "없음 — 기반 정비"))) == []
+    # 템플릿 자리표시를 그대로 두면 FAIL
+    assert any("움직이는 축" in e for e in validate(_axis_plan("2026-11-23", line))), "placeholder"
+
+
+def test_own_overlap_reads_glob_shape():
+    # 2026-11-23 example-site M214 — 와일드카드를 첫 글롭 앞 접두로만 읽어 다른 새 파일끼리도 겹친다고 막았다
+    import validate_plan_gate as v
+    n, o = v._norm_own, v._own_overlap
+    assert not o(n("recipes/**/x-*.md"), n("recipes/**/y-*.md"))
+    assert not o(n("m214-x*.mjs"), n("m214-y*.mjs"))
+    assert o(n("recipes/**/x-*.md"), n("recipes"))
+    assert o(n("recipes/**/x-*.md"), n("recipes/a/x-1.md"))
+    assert not o(n("recipes/**/x-*.md"), n("recipes/a/y-1.md"))
+    assert o(n("scripts"), n("scripts/x.py"))
+    assert o(n("**"), n("anything"))
+
+
+# ── 2026-12-02 example-site M217: 「`dir` 에서 `cmd`」 산문 폴더 지정은 승인 전 FAIL ────────────
+# reverify_steps 는 Verify 의 백틱 명령을 늘 레포 뿌리에서 돌린다 — 산문으로 작업 폴더를 적으면 전부 Missing script 였다.
+def _prose_dir_plan(verify: str) -> str:
+    return GOOD.replace("  - Verify: test one\n", f"  - Verify: {verify}\n")
+
+
+def test_prose_dir_verify_fails_pre_approval_with_cd_hint():
+    plan = _prose_dir_plan("`examples/ui-vocabulary-site` 에서 `npm run lint` exit 0")
+    errs = [e for e in validate(plan, pre_approval=True) if "에서" in e]
+    assert len(errs) == 1, errs
+    assert "cd examples/ui-vocabulary-site && npm run lint" in errs[0], errs[0]
+
+
+def test_prose_dir_verify_is_not_flagged_after_approval():
+    # 승인된 옛 계획서를 깨지 않는다 — 승인 후 재검증은 이 규칙이 꺼져 있다
+    plan = _prose_dir_plan("`examples/ui-vocabulary-site` 에서 `npm run lint` exit 0")
+    assert not any("에서" in e for e in validate(plan))
+
+
+def test_cd_form_and_non_command_mentions_pass_pre_approval():
+    for ok in (
+        "`cd examples/ui-vocabulary-site && npm run lint` exit 0",   # 권장 꼴
+        "`scripts/x.py` 에서 `parse()` 가 호출된다",                    # 파일 + 함수 언급
+        "`scripts/x.py` 에서 `rg foo` 0건",                            # 파일 안 검색 — 폴더 지정 아님
+        "`examples/site` 에서 확인한다",                                # 뒤에 백틱 명령 없음
+    ):
+        errs = [e for e in validate(_prose_dir_plan(ok), pre_approval=True) if "cd <" in e or "산문" in e]
+        assert errs == [], (ok, errs)
+
+
+# ── 2026-12-06: 단일 계획의 전체 검사 leaf 는 사유 줄이 있어야 승인 전 게이트를 넘는다 (ADR 0040 결정 4) ──
+from validate_plan_gate import validate_full_suite_seat  # noqa: E402
+
+_SINGLE_FULL = (
+    "> 생성: 2026-12-06\n\n## Steps\n"
+    "- [ ] **step-1 — 필드 레지스트리**\n  - Verify: `cargo test -p example --test care`\n"
+    "- [ ] **step-2 — 통합 확인 — 전체 검사 1회**\n  - Verify: `cargo test --workspace`\n"
+)
+
+
+def test_single_plan_full_suite_leaf_is_rejected():   # example-project M10~M13 재현 — 단일 계획마다 25분 전체 검사
+    errs = validate_full_suite_seat(_SINGLE_FULL)
+    assert len(errs) == 1 and errs[0].startswith("step-2:") and "ADR 0040" in errs[0], errs
+
+
+def test_full_suite_leaf_with_reason_passes():
+    assert validate_full_suite_seat(_SINGLE_FULL + "\n- 전체 검사 사유: 출시 직전 — v0.4 배포\n") == []
+
+
+def test_fanned_main_plan_keeps_integration_full_suite():   # ADR 0041 — 펼친 계획 main 의 마지막 1회는 그대로
+    fanned = _SINGLE_FULL + "\n## 갈래 목록\n- a · 가 · 완료 기준: x · 소유: src/a/\n- b · 나 · 완료 기준: y · 소유: src/b/\n"
+    assert validate_full_suite_seat(fanned) == []
+
+
+def test_full_suite_seat_only_checked_before_approval():
+    plan = DRAFT + "\n" + _SINGLE_FULL.split("## Steps\n", 1)[1]
+    assert any("단일 계획에 전체 검사" in e for e in validate(plan, pre_approval=True))
+    assert not any("단일 계획에 전체 검사" in e for e in validate(plan))   # 승인된 옛 계획서를 깨지 않는다
+
+def test_site_recreation_routes(tmp_path):
+    from validate_plan_gate import validate_site_plan
+    (tmp_path / "methodology").mkdir()
+    plan = "# 신규 고품질 사이트 채집\n## 결정 로그\n- methodology/site-recreation.md 적용\n## Step 트리\n- [ ] **step-1 — 확인**\n"
+    assert not validate_site_plan(plan, tmp_path)
+    (tmp_path / "methodology/site-recreation.md").touch()
+    demo = plan + "- Verify: 예제 자체 조작 확인\n"
+    assert len(validate_site_plan(demo, tmp_path)) == 2
+    fragment = plan + "- Verify: P1 지도 P2 원문 P3 채택 근거 및 원본과 같은 입력 대조\n"
+    assert not validate_site_plan(fragment, tmp_path)
+    mixed = fragment.replace("사이트 채집", "사이트 채집 및 체험 재현")
+    trace = "- Verify: behavior-trace.cjs 정답지와 이식본 차이\n"
+    assert validate_site_plan(mixed + "## 진행 로그\n" + trace, tmp_path)
+    assert not validate_site_plan(mixed + trace, tmp_path)
+    assert not validate_site_plan(plan.replace("사이트 채집", "사이트 재현") + trace, tmp_path)
+    assert not validate_site_plan(plan.replace("적용", "후보 검토만"), tmp_path)
+    assert not validate_site_plan(plan.replace("사이트 채집", "기존 사이트 수정"), tmp_path)
+
+
+def test_site_decision_before_title_and_branch_fallback(tmp_path):
+    from validate_plan_gate import validate_site_plan
+    guide = tmp_path / "methodology/site-recreation.md"
+    guide.parent.mkdir()
+    guide.touch()
+    plan = ("# 기존 189곳 전수 보완\n## 결정 로그\n- 사이트 작업 유형: 혼합\n"
+            "- methodology/site-recreation.md 적용\n## Step 트리\n"
+            "- Verify: P1 지도 P2 원문 P3 채택 근거, 원본과 같은 입력 비교\n"
+            "- Verify: behavior-trace.cjs 정답지 차이\n")
+    assert not validate_site_plan(plan, tmp_path)
+    for token in ("methodology/site-recreation.md", "P3", "behavior-trace.cjs"):
+        assert validate_site_plan(plan.replace(token, ""), tmp_path), token
+    assert validate_site_plan(plan.replace("혼합", "오타"), tmp_path)
+    decisions = plan.replace("사이트 작업 유형: 혼합", "사이트 조각 채집 및 체험 재현")
+    assert validate_site_plan(decisions.replace("P3", ""), tmp_path)
+    assert validate_site_plan(decisions.replace("behavior-trace.cjs", ""), tmp_path)
+    packet = tmp_path / ".harness/fanout/branch.json"
+    packet.parent.mkdir(parents=True)
+    packet.write_text('{"title": "기존 재현 사이트 복구"}', encoding="utf-8")
+    assert validate_site_plan("# 전수 보완\n", tmp_path)
+    assert validate_site_plan(plan.replace("혼합", "후보 조사만"), tmp_path)
+
+
+# M42 (2026-12-23): `## 자동 소유 허용` 이 있는데 문법이 틀리면 승인 전에 고칠 꼴을 말한다.
+_AUTO_BASE = re.sub(r"> 생성: \d{4}-\d{2}-\d{2}", "> 생성: 2026-12-23", _FAN_BASE).replace(
+    "## 스캐폴딩 결정", "## milestone\n- **milestone**: M1\n- **움직이는 축**: 없음 — 시험\n## 스캐폴딩 결정", 1)
+
+
+def _auto_own_plan(lines: str) -> str:
+    return _fan_plan(_FAN_TWO + "\n## 자동 소유 허용\n" + lines + "\n\n", base=_AUTO_BASE)
+
+
+def test_auto_own_is_not_applied_to_older_plans():
+    old = _auto_own_plan("- gate: scripts/lib").replace("> 생성: 2026-12-23", "> 생성: 2026-12-22")
+    assert not any("자동 소유 허용" in e for e in validate(old))
+
+
+def test_auto_own_valid_section_passes():
+    assert validate(_auto_own_plan("> 화면 폴더만\n- gate: scripts/lib/**\n- close: docs/close-extra/**")) == []
+
+
+def test_auto_own_bad_lines_name_the_shape():
+    for bad in ("- gate: scripts/lib", "- gate: scripts/lib/*.py", "- gate · scripts/lib/**", "gate: scripts/lib/**", "- gate: `scripts/lib/**`",
+                # 실행 때 어떤 파일과도 맞지 않거나 늘 거절되는 표기
+                "- gate: ./scripts/lib/**", "- gate: /scripts/lib/**", "- gate: scripts//lib/**", "- gate: .github/workflows/**"):
+        errs = [e for e in validate(_auto_own_plan(bad)) if "자동 소유 허용" in e]
+        assert len(errs) == 1 and "- <갈래 id>: 폴더/**" in errs[0], (bad, errs)
+
+
+def test_auto_own_heading_with_a_tail_fails():
+    """실행 쪽은 제목이 정확할 때만 절로 읽는다 — 꼬리말이 붙으면 말없이 없는 절이 된다."""
+    plan = _auto_own_plan("- gate: scripts/lib/**").replace("## 자동 소유 허용\n", "## 자동 소유 허용 (화면 폴더)\n", 1)
+    errs = [e for e in validate(plan) if "자동 소유 허용" in e]
+    assert len(errs) == 1 and "제목" in errs[0], errs
+
+
+def test_auto_own_words_in_another_heading_are_not_the_section():
+    """이 기능을 고치는 계획서가 제목에 같은 말을 쓴다고 막지 않는다."""
+    plan = _AUTO_BASE.replace("## 스캐폴딩 결정", "## 자동 소유 허용이 안 되던 원인\n- 제목이 달랐다\n\n## 스캐폴딩 결정", 1)
+    assert not any("자동 소유 허용" in e for e in validate(plan))
+
+
+def test_auto_own_unknown_lane_fails():
+    errs = validate(_auto_own_plan("- nobody: scripts/lib/**"))
+    assert any("자동 소유 허용" in e and "nobody" in e for e in errs), errs
+
+
+def test_auto_own_without_lanes_fails():
+    plan = _AUTO_BASE.replace("## 스캐폴딩 결정", "## 자동 소유 허용\n- gate: scripts/**\n\n## 스캐폴딩 결정", 1)
+    assert any("자동 소유 허용" in e and "갈래 목록" in e for e in validate(plan))
